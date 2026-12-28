@@ -1,0 +1,27 @@
+# Build outputs & packaged releases
+dist/
+target/
+*.exe
+*.pdb
+*.dSYM/
+
+# Portable user data (saved connections, plaintext passwords, snapshots)
+blood_vnc_data/
+connections.json
+
+# Blood toolchain / local store caches
+.blood/
+*.k2
+.blood-cache/
+install.sh
+install.ps1
+
+# OS & editor files
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~
