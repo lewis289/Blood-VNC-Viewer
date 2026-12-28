@@ -1,0 +1,458 @@
+namespace blood_vnc.worker
+
+// Background VNC session engine & concurrent multi-connection snapshot peeker.
+// Runs all TCP I/O, OpenSSH tunneling, RFB decompression, and PNG thumbnail
+// resizing off the UI thread so the native GPU UI stays responsive at 60 FPS.
+
+pub enum SessionCmd {
+    Connect { profile: blood_vnc.storage.ConnectionProfile }
+    Disconnect
+    Pointer { mask: u8, x: u16, y: u16 }
+    Key { down: bool, keysym: u32 }
+    CutText { text: str }
+    RequestFullRefresh
+    CaptureSnapshot
+    Shutdown
+}
+
+pub enum SessionEvent {
+    Connecting { conn_id: str, status: str }
+    Connected { conn_id: str, desktop_name: str, w: u32, h: u32, ssh_used: bool }
+    Frame {
+        conn_id: str
+        w: u32
+        h: u32
+        rgba: Vec<u8>
+        ratio_text: str
+        encoding_name: str
+        wire_kb: u64
+        frame_count: u64
+    }
+    SnapshotSaved {
+        conn_id: str
+        w: u32
+        h: u32
+        rgba: Vec<u8>
+        resolution: str
+        epoch_s: i64
+    }
+    Disconnected { conn_id: str, reason: str }
+    Error { conn_id: str, message: str }
+}
+
+pub enum SnapCmd {
+    RefreshAll { profiles: Vec<blood_vnc.storage.ConnectionProfile> }
+    RefreshOne { profile: blood_vnc.storage.ConnectionProfile }
+    Shutdown
+}
+
+pub enum SnapEvent {
+    Started { total: u64 }
+    CardProgress { conn_id: str, status: str }
+    CardUpdated {
+        conn_id: str
+        w: u32
+        h: u32
+        rgba: Vec<u8>
+        resolution: str
+        status: str
+        epoch_s: i64
+    }
+    CardFailed { conn_id: str, status: str }
+    Finished { ok: u64, failed: u64 }
+}
+
+priv fn now_epoch_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+// Establishes either a direct TCP RFB connection or an OpenSSH-tunneled RFB connection.
+priv fn open_rfb_and_tunnel(
+    profile: blood_vnc.storage.ConnectionProfile,
+    timeout_sec: i64,
+) -> (blood_vnc.rfb.RfbClient, Option<blood_vnc.ssh_tunnel.SshTunnel>) needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Clock } fails { blood_vnc.rfb.RfbError } {
+    let preset = blood_vnc.rfb.CompressionPreset.from_name(profile.compression)
+    if profile.ssh_enabled {
+        let ssh_host = if profile.ssh_host.is_empty() { profile.host.clone() } else { profile.ssh_host.clone() }
+        let remote_vnc_host = if profile.ssh_host.is_empty() { "127.0.0.1" } else { profile.host.clone() }
+        let scfg = blood_vnc.ssh_tunnel.SshConfig {
+            ssh_host
+            ssh_port: profile.ssh_port
+            ssh_user: profile.ssh_user.clone()
+            ssh_key_path: profile.ssh_key_path.clone()
+            remote_vnc_host
+            remote_vnc_port: profile.port
+        }
+        let tunnel = try {
+            blood_vnc.ssh_tunnel.SshTunnel.start(scfg, (timeout_sec * 1000i64).to_u64())?
+        } catch {
+            e => fail blood_vnc.rfb.RfbError.Io { msg: e.describe() }
+        }
+        let lport = tunnel.local_port
+        let client = try {
+            blood_vnc.rfb.RfbClient.connect("127.0.0.1", lport, profile.password, preset, profile.jpeg_quality, timeout_sec)?
+        } catch {
+            e => {
+                tunnel.stop()
+                fail e
+            }
+        }
+        (client, .Some(tunnel))
+    } else {
+        let client = blood_vnc.rfb.RfbClient.connect(profile.host, profile.port, profile.password, preset, profile.jpeg_quality, timeout_sec)?
+        (client, .None)
+    }
+}
+
+priv fn emit_snapshot(
+    store: blood_vnc.storage.PortableStore,
+    conn_id: str,
+    fb: blood_vnc.rfb.Framebuffer,
+    evt_sink: std.sync.Sink<SessionEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if store.save_snapshot(conn_id, fb.w, fb.h, fb.pixels) is .Some(thumb) {
+        let _ = evt_sink.try_send(SessionEvent.SnapshotSaved {
+            conn_id: conn_id.clone()
+            w: thumb.w
+            h: thumb.h
+            rgba: thumb.pixels
+            resolution: "${fb.w}x${fb.h}"
+            epoch_s: now_epoch_s()
+        })
+    }
+}
+
+priv fn run_single_session(
+    profile: blood_vnc.storage.ConnectionProfile,
+    store: blood_vnc.storage.PortableStore,
+    cmd_ch: std.sync.Channel<SessionCmd>,
+    evt_sink: std.sync.Sink<SessionEvent>,
+) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let conn_id = profile.id.clone()
+    let mode_label = if profile.ssh_enabled {
+        "Starting OpenSSH tunnel (Blood has no native crypto)..."
+    } else {
+        "Connecting to ${profile.host}:${profile.port}..."
+    }
+    let _ = evt_sink.try_send(SessionEvent.Connecting { conn_id: conn_id.clone(), status: mode_label })
+
+    try {
+        let (client, tunnel_opt) = open_rfb_and_tunnel(profile, 12i64)?
+        run_connected_session(profile, conn_id, move client, move tunnel_opt, store, cmd_ch, evt_sink)
+    } catch {
+        e => {
+            let _ = evt_sink.try_send(SessionEvent.Error { conn_id: conn_id.clone(), message: e.describe() })
+            false
+        }
+    }
+}
+
+priv fn run_connected_session(
+    profile: blood_vnc.storage.ConnectionProfile,
+    conn_id: str,
+    move client: blood_vnc.rfb.RfbClient,
+    move tunnel_opt: Option<blood_vnc.ssh_tunnel.SshTunnel>,
+    store: blood_vnc.storage.PortableStore,
+    cmd_ch: std.sync.Channel<SessionCmd>,
+    evt_sink: std.sync.Sink<SessionEvent>,
+) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+
+    let _ = evt_sink.try_send(SessionEvent.Connected {
+        conn_id: conn_id.clone()
+        desktop_name: client.desktop_name.clone()
+        w: client.fb.w
+        h: client.fb.h
+        ssh_used: profile.ssh_enabled
+    })
+
+    let captured_initial = false
+    let shutdown_requested = false
+    let disconnect_reason = "Disconnected"
+
+    loop {
+        // 1. Drain all queued UI input / control commands without blocking
+        let should_stop = false
+        loop {
+            let rec = cmd_ch.try_recv()
+            match move rec {
+                .Ok(cmd) => {
+                    match cmd {
+                        .Disconnect => {
+                            disconnect_reason = "Disconnected by user"
+                            should_stop = true
+                            break
+                        }
+                        .Shutdown => {
+                            disconnect_reason = "Application closing"
+                            shutdown_requested = true
+                            should_stop = true
+                            break
+                        }
+                        .Connect { .. } => {
+                            // Ignore nested connect until disconnected
+                        }
+                        .Pointer { mask, x, y } => {
+                            if !profile.view_only {
+                                let _ = try { client.send_pointer_event(mask, x, y)? } catch {
+                                    e => {
+                                        disconnect_reason = e.describe()
+                                        should_stop = true
+                                    }
+                                }
+                            }
+                        }
+                        .Key { down, keysym } => {
+                            if !profile.view_only && keysym != 0u32 {
+                                let _ = try { client.send_key_event(down, keysym)? } catch {
+                                    e => {
+                                        disconnect_reason = e.describe()
+                                        should_stop = true
+                                    }
+                                }
+                            }
+                        }
+                        .CutText { text } => {
+                            if !profile.view_only {
+                                try {
+                                    client.send_cut_text(text)?
+                                } catch {
+                                    e => {
+                                        disconnect_reason = e.describe()
+                                        should_stop = true
+                                    }
+                                }
+                            }
+                        }
+                        .RequestFullRefresh => {
+                            try {
+                                client.send_fb_update_request(false, 0u16, 0u16, client.fb.w.to_u16(), client.fb.h.to_u16())?
+                            } catch {
+                                e => {
+                                    disconnect_reason = e.describe()
+                                    should_stop = true
+                                }
+                            }
+                        }
+                        .CaptureSnapshot => {
+                            emit_snapshot(store, conn_id, client.fb, evt_sink)
+                        }
+                    }
+                    if should_stop { break }
+                }
+                .Err(.Empty) => break
+                .Err(.Closed) => {
+                    shutdown_requested = true
+                    should_stop = true
+                    break
+                }
+            }
+        }
+        if should_stop {
+            break
+        }
+
+        // 2. Process incoming RFB server messages when socket data is ready
+        if client.has_pending_data() {
+            let msg_res: Result<bool, blood_vnc.rfb.RfbError> = try client.read_server_message()
+            match msg_res {
+                .Ok(updated) => {
+                    if updated {
+                        let _ = evt_sink.try_send(SessionEvent.Frame {
+                            conn_id: conn_id.clone()
+                            w: client.fb.w
+                            h: client.fb.h
+                            rgba: client.fb.pixels.clone()
+                            ratio_text: client.stats.ratio_text()
+                            encoding_name: blood_vnc.rfb.encoding_name(client.stats.last_encoding)
+                            wire_kb: client.stats.wire_bytes / 1024u64
+                            frame_count: client.stats.frame_count
+                        })
+                        if !captured_initial {
+                            captured_initial = true
+                            emit_snapshot(store, conn_id, client.fb, evt_sink)
+                        }
+                    }
+                }
+                .Err(e) => {
+                    disconnect_reason = e.describe()
+                    break
+                }
+            }
+        } else {
+            // Brief sleep keeps CPU near 0% while keeping input latency <= 4ms
+            std.sys.Clock.sleep(std.time.millis(4i64))
+        }
+    }
+
+    // Save final snapshot on clean disconnect if we received at least one frame
+    if captured_initial {
+        emit_snapshot(store, conn_id, client.fb, evt_sink)
+    }
+
+    client.close()
+    match move tunnel_opt {
+        .Some(t) => t.stop()
+        .None => ()
+    }
+
+    let _ = evt_sink.try_send(SessionEvent.Disconnected {
+        conn_id: conn_id.clone()
+        reason: disconnect_reason
+    })
+    shutdown_requested
+}
+
+pub fn session_worker_loop(
+    store: blood_vnc.storage.PortableStore,
+    cmd_ch: std.sync.Channel<SessionCmd>,
+    evt_sink: std.sync.Sink<SessionEvent>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let cmd_res = try cmd_ch.recv()
+        let cmd = match move cmd_res {
+            .Ok(c) => c
+            .Err(_) => break
+        }
+        match move cmd {
+            .Connect { profile } => {
+                let shutdown = run_single_session(profile, store, cmd_ch, evt_sink)
+                if shutdown {
+                    break
+                }
+            }
+            .Shutdown => break
+            _ => ()
+        }
+    }
+}
+
+// Peeks a single saved connection to capture a fresh snapshot thumbnail.
+priv fn peek_one_connection(
+    profile: blood_vnc.storage.ConnectionProfile,
+    store: blood_vnc.storage.PortableStore,
+    evt_sink: std.sync.Sink<SnapEvent>,
+) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let conn_id = profile.id.clone()
+    let _ = evt_sink.try_send(SnapEvent.CardProgress {
+        conn_id: conn_id.clone()
+        status: if profile.ssh_enabled { "SSH peeking..." } else { "Peeking..." }
+    })
+
+    try {
+        let (client, tunnel_opt) = open_rfb_and_tunnel(profile, 6i64)?
+        peek_connected(conn_id, move client, move tunnel_opt, store, evt_sink)
+    } catch {
+        e => {
+            let _ = evt_sink.try_send(SnapEvent.CardFailed {
+                conn_id
+                status: e.describe()
+            })
+            false
+        }
+    }
+}
+
+priv fn peek_connected(
+    conn_id: str,
+    move client: blood_vnc.rfb.RfbClient,
+    move tunnel_opt: Option<blood_vnc.ssh_tunnel.SshTunnel>,
+    store: blood_vnc.storage.PortableStore,
+    evt_sink: std.sync.Sink<SnapEvent>,
+) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+
+    // Wait up to 4 seconds for at least 1 framebuffer update (up to 3 messages to clear cursor/bell/resize)
+    let got_frame = false
+    let waited_ms: u64 = 0u64
+    let msgs: u64 = 0u64
+    while waited_ms < 4000u64 && msgs < 6u64 {
+        if client.has_pending_data() {
+            let r: Result<bool, blood_vnc.rfb.RfbError> = try client.read_server_message()
+            match r {
+                .Ok(updated) => {
+                    msgs += 1u64
+                    if updated {
+                        got_frame = true
+                        if client.stats.rect_count > 0u64 {
+                            break
+                        }
+                    }
+                }
+                .Err(_) => break
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(25i64))
+            waited_ms += 25u64
+        }
+    }
+
+    let ok = false
+    if got_frame {
+        if store.save_snapshot(conn_id, client.fb.w, client.fb.h, client.fb.pixels) is .Some(thumb) {
+            let res_str = "${client.fb.w}x${client.fb.h}"
+            let ratio = client.stats.ratio_text()
+            let _ = evt_sink.try_send(SnapEvent.CardUpdated {
+                conn_id: conn_id.clone()
+                w: thumb.w
+                h: thumb.h
+                rgba: thumb.pixels
+                resolution: res_str
+                status: "Online · $ratio"
+                epoch_s: now_epoch_s()
+            })
+            ok = true
+        }
+    }
+    if !ok {
+        let _ = evt_sink.try_send(SnapEvent.CardFailed {
+            conn_id: conn_id.clone()
+            status: "Connected, but no frame arrived in time"
+        })
+    }
+
+    client.close()
+    match move tunnel_opt {
+        .Some(t) => t.stop()
+        .None => ()
+    }
+    ok
+}
+
+pub fn snapshot_worker_loop(
+    store: blood_vnc.storage.PortableStore,
+    cmd_ch: std.sync.Channel<SnapCmd>,
+    evt_sink: std.sync.Sink<SnapEvent>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let cmd_res = try cmd_ch.recv()
+        let cmd = match move cmd_res {
+            .Ok(c) => c
+            .Err(_) => break
+        }
+        match move cmd {
+            .RefreshOne { profile } => {
+                let _ = evt_sink.try_send(SnapEvent.Started { total: 1u64 })
+                let ok = peek_one_connection(profile, store, evt_sink)
+                let _ = evt_sink.try_send(SnapEvent.Finished {
+                    ok: if ok { 1u64 } else { 0u64 }
+                    failed: if ok { 0u64 } else { 1u64 }
+                })
+            }
+            .RefreshAll { profiles } => {
+                let total = profiles.len()
+                let _ = evt_sink.try_send(SnapEvent.Started { total })
+                let ok_count: u64 = 0u64
+                let fail_count: u64 = 0u64
+                for i in 0..total {
+                    let p = profiles[i].clone()
+                    if peek_one_connection(p, store, evt_sink) {
+                        ok_count += 1u64
+                    } else {
+                        fail_count += 1u64
+                    }
+                }
+                let _ = evt_sink.try_send(SnapEvent.Finished { ok: ok_count, failed: fail_count })
+            }
+            .Shutdown => break
+        }
+    }
+}

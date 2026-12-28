@@ -1,0 +1,1547 @@
+namespace blood_vnc
+
+// Blood VNC Viewer — Portable pure-Blood RFB/VNC client with native GPU UI.
+// Works on Windows and macOS using Blood's `pkg/ui`, `pkg/image`, and `std`.
+
+@derive(Copy, Eq)
+enum Screen {
+    Gallery
+    Editor
+    Viewer
+}
+
+@derive(Copy, Eq)
+struct ThumbSlot {
+    tex: ui.ImageId
+    w: u32
+    h: u32
+}
+
+struct PendingThumb {
+    conn_id: str
+    w: u32
+    h: u32
+    rgba: Vec<u8>
+}
+
+enum Msg {
+    // Navigation & global actions
+    OpenNewEditor
+    OpenEdit { id: str }
+    CancelEditor
+    ToggleCryptoDetails
+    RefreshAllSnapshots
+    RefreshOneSnapshot { id: str }
+    ConnectSaved { id: str }
+    DeleteSaved { id: str }
+
+    // Editor form fields
+    EditName { v: str }
+    EditHost { v: str }
+    EditPort { v: str }
+    EditPassword { v: str }
+    EditCompression { preset: str }
+    EditQuality { q: u8 }
+    ToggleEditViewOnly
+    ToggleEditSsh
+    EditSshHost { v: str }
+    EditSshPort { v: str }
+    EditSshUser { v: str }
+    EditSshKey { v: str }
+    SaveEditor { connect_after: bool }
+
+    // Viewer controls
+    Disconnect
+    CaptureSnapshot
+    RequestRefresh
+    SendCtrlAltDel
+    ToggleFitScale
+    ToggleViewerViewOnly
+
+    // Viewer remote input
+    ViewportPointer { mask: u8, rx: u16, ry: u16 }
+    ViewportWheel { dy: f32, dx: f32, rx: u16, ry: u16 }
+    ViewportKey { down: bool, key: ui.KeyIn, shift: bool }
+    ViewportMods { mods: ui.Mods }
+    ViewportText { text: str }
+
+    // Window / timer ticks
+    WindowResized { w: f32, h: f32 }
+    PollTick
+    QuitApp
+}
+
+struct EditorForm {
+    editing_id: Option<str> = .None
+    name: str = ""
+    host: str = "127.0.0.1"
+    port_text: str = "5900"
+    password: str = ""
+    compression: str = "Balanced"
+    jpeg_quality: u8 = 6u8
+    view_only: bool = false
+    ssh_enabled: bool = false
+    ssh_host: str = ""
+    ssh_port_text: str = "22"
+    ssh_user: str = ""
+    ssh_key_path: str = ""
+    error_text: str = ""
+}
+
+fn EditorForm.from_profile(p: blood_vnc.storage.ConnectionProfile) -> EditorForm {
+    EditorForm {
+        editing_id: .Some(p.id.clone())
+        name: p.name.clone()
+        host: p.host.clone()
+        port_text: "${p.port}"
+        password: p.password.clone()
+        compression: p.compression.clone()
+        jpeg_quality: p.jpeg_quality
+        view_only: p.view_only
+        ssh_enabled: p.ssh_enabled
+        ssh_host: p.ssh_host.clone()
+        ssh_port_text: "${p.ssh_port}"
+        ssh_user: p.ssh_user.clone()
+        ssh_key_path: p.ssh_key_path.clone()
+        error_text: ""
+    }
+}
+
+fn EditorForm.new_blank() -> EditorForm {
+    let base = blood_vnc.storage.ConnectionProfile.empty("")
+    EditorForm {
+        editing_id: .None
+        name: base.name
+        host: base.host
+        port_text: "${base.port}"
+        password: base.password
+        compression: base.compression
+        jpeg_quality: base.jpeg_quality
+        view_only: base.view_only
+        ssh_enabled: base.ssh_enabled
+        ssh_host: base.ssh_host
+        ssh_port_text: "${base.ssh_port}"
+        ssh_user: base.ssh_user
+        ssh_key_path: base.ssh_key_path
+        error_text: ""
+    }
+}
+
+struct AppState {
+    screen: Screen = .Gallery
+    data_dir: str = ""
+    store_dirty: bool = false
+    store_data: blood_vnc.storage.StoreFile = blood_vnc.storage.StoreFile {}
+
+    // UI preferences & status
+    show_crypto_details: bool = false
+    banner_status: str = "Ready · Portable storage active"
+    refreshing_snapshots: bool = false
+    win_w: f32 = 1220.0
+    win_h: f32 = 820.0
+
+    // Editor state
+    form: EditorForm = EditorForm {}
+
+    // Live viewer state
+    active_conn_id: str = ""
+    active_title: str = ""
+    active_status: str = ""
+    active_connected: bool = false
+    active_ssh: bool = false
+    active_view_only: bool = false
+    fit_to_window: bool = true
+    fb_w: u32 = 0u32
+    fb_h: u32 = 0u32
+    live_tex: ui.ImageId = ui.ImageId.none()
+    ratio_text: str = "1.0x"
+    encoding_name: str = "-"
+    wire_kb: u64 = 0u64
+    frame_count: u64 = 0u64
+    mouse_mask: u8 = 0u8
+    last_mods: ui.Mods = ui.Mods {}
+
+    // Thumbnail GPU texture slots keyed by connection id
+    thumbs: Map<str, ThumbSlot> = Map.new()
+    pending_thumbs: Vec<PendingThumb> = []
+    pending_live_frame: Option<(u32, u32, Vec<u8>)> = .None
+    app_icon_tex: ui.ImageId = ui.ImageId.none()
+    pending_app_icon: Option<(u32, u32, Vec<u8>)> = .None
+
+    // Outbound worker queues flushed by main loop after each turn
+    out_vnc: Vec<blood_vnc.worker.SessionCmd> = []
+    out_snap: Vec<blood_vnc.worker.SnapCmd> = []
+    deleted_ids: Vec<str> = []
+    want_quit: bool = false
+}
+
+// --- Theme palette (Blood obsidian & crimson) ---
+fn col_bg() -> ui.Color { ui.Color.from_rgb(0x0D0F14u32, 1.0) }
+fn col_surface() -> ui.Color { ui.Color.from_rgb(0x161922u32, 1.0) }
+fn col_card() -> ui.Color { ui.Color.from_rgb(0x1B1F2Bu32, 1.0) }
+fn col_card_hover() -> ui.Color { ui.Color.from_rgb(0x222736u32, 1.0) }
+fn col_border() -> ui.Color { ui.Color.from_rgb(0x2B3142u32, 1.0) }
+fn col_text() -> ui.Color { ui.Color.from_rgb(0xEEF1F6u32, 1.0) }
+fn col_muted() -> ui.Color { ui.Color.from_rgb(0x9AA3B5u32, 1.0) }
+fn col_crimson() -> ui.Color { ui.Color.from_rgb(0xC92A3Eu32, 1.0) }
+fn col_crimson_hi() -> ui.Color { ui.Color.from_rgb(0xE03A4Fu32, 1.0) }
+fn col_crimson_lo() -> ui.Color { ui.Color.from_rgb(0x9E1E2Fu32, 1.0) }
+fn col_warn_bg() -> ui.Color { ui.Color.from_rgb(0x2D1D14u32, 1.0) }
+fn col_warn_border() -> ui.Color { ui.Color.from_rgb(0xC7772Eu32, 1.0) }
+fn col_warn_text() -> ui.Color { ui.Color.from_rgb(0xF6C48Bu32, 1.0) }
+fn col_ok_bg() -> ui.Color { ui.Color.from_rgb(0x152B22u32, 1.0) }
+fn col_ok_text() -> ui.Color { ui.Color.from_rgb(0x6EE7B7u32, 1.0) }
+fn col_ssh_bg() -> ui.Color { ui.Color.from_rgb(0x19253Au32, 1.0) }
+fn col_ssh_text() -> ui.Color { ui.Color.from_rgb(0x7CB7FFu32, 1.0) }
+fn col_btn() -> ui.Color { ui.Color.from_rgb(0x252B3Bu32, 1.0) }
+fn col_btn_hover() -> ui.Color { ui.Color.from_rgb(0x31384Du32, 1.0) }
+fn col_input_bg() -> ui.Color { ui.Color.from_rgb(0x10131Bu32, 1.0) }
+
+fn btn_primary(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(col_crimson())
+        hover_bg: .Some(col_crimson_hi())
+        pressed_bg: .Some(col_crimson_lo())
+        color: .Some(col_text())
+        radius: 7.0
+        pad: ui.Insets.xy(14.0, 8.0)
+        font: ui.Font.sized(13.0, 0u8)
+    })
+}
+
+fn btn_secondary(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(col_btn())
+        hover_bg: .Some(col_btn_hover())
+        pressed_bg: .Some(col_surface())
+        border: .Some(col_border())
+        border_w: 1.0
+        color: .Some(col_text())
+        radius: 7.0
+        pad: ui.Insets.xy(13.0, 8.0)
+        font: ui.Font.sized(13.0, 0u8)
+    })
+}
+
+fn btn_small(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(col_btn())
+        hover_bg: .Some(col_btn_hover())
+        border: .Some(col_border())
+        border_w: 1.0
+        color: .Some(col_text())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font.sized(12.0, 0u8)
+    })
+}
+
+fn btn_danger_small(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x351820u32, 1.0))
+        hover_bg: .Some(col_crimson())
+        border: .Some(ui.Color.from_rgb(0x6E2735u32, 1.0))
+        border_w: 1.0
+        color: .Some(ui.Color.from_rgb(0xFCA5A5u32, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font.sized(12.0, 0u8)
+    })
+}
+
+fn field_spec_for(mut v: ui.View<Msg>, w: ui.Sizing) -> ui.FieldSpec {
+    let st = v.style(ui.Style {
+        bg: .Some(col_input_bg())
+        border: .Some(col_border())
+        border_w: 1.0
+        color: .Some(col_text())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 7.0)
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    ui.FieldSpec {
+        w
+        h: ui.Sizing.fixed(34.0)
+        style: st
+    }
+}
+
+fn clamp_u16(val: f32, max_v: u32) -> u16 {
+    if max_v == 0u32 {
+        return 0u16
+    }
+    let clamped = if val < 0.0 { 0.0 } else if val >= max_v.to_f32() { (max_v - 1u32).to_f32() } else { val }
+    clamped.to_u64().to_u16()
+}
+
+fn map_pointer_coords(ev: ui.InputEvent, fb_w: u32, fb_h: u32) -> (u16, u16) {
+    if ev.rect.w <= 1.0 || ev.rect.h <= 1.0 || fb_w == 0u32 || fb_h == 0u32 {
+        return (0u16, 0u16)
+    }
+    let nx = (ev.x - ev.rect.x) / ev.rect.w
+    let ny = (ev.y - ev.rect.y) / ev.rect.h
+    let rx = clamp_u16(nx * fb_w.to_f32(), fb_w)
+    let ry = clamp_u16(ny * fb_h.to_f32(), fb_h)
+    (rx, ry)
+}
+
+fn find_profile_index(list: Vec<blood_vnc.storage.ConnectionProfile>, id: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// --- Shell declaration (window + polling cadence) ---
+fn shell(s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let title = match s.screen {
+        .Gallery => "Blood VNC Viewer — Portable Connections & Snapshots"
+        .Editor => "Blood VNC Viewer — Connection Profile"
+        .Viewer => {
+            if s.active_title.is_empty() {
+                "Blood VNC Viewer — Live Session"
+            } else {
+                "Blood VNC — ${s.active_title}"
+            }
+        }
+    }
+    let spec = ui.app.WindowSpec.standard(1220.0, 820.0)
+    sh.window_with(ui.app.Main {}, title, spec)
+    sh.on_close(Msg.QuitApp)
+    sh.on_quit(Msg.QuitApp)
+    sh.on_change { info => Msg.WindowResized { w: info.w, h: info.h } }
+
+    // Poll smoothly at 60 FPS during active VNC streaming, slower during snapshot refresh,
+    // and gently while idle so external/worker events are always picked up.
+    if s.screen == .Viewer {
+        sh.every("vnc_poll", std.time.millis(16i64), Msg.PollTick)
+    } else if s.refreshing_snapshots {
+        sh.every("snap_poll", std.time.millis(60i64), Msg.PollTick)
+    } else {
+        sh.every("idle_poll", std.time.millis(250i64), Msg.PollTick)
+    }
+}
+
+// --- Drawing ---
+fn draw_crypto_banner(s: AppState, mut v: ui.View<Msg>) {
+    let warn_box = v.style(ui.Style {
+        bg: .Some(col_warn_bg())
+        border: .Some(col_warn_border())
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(col_warn_text())
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(col_text())
+        font: ui.Font.sized(12.0, 0u8)
+    })
+    let toggle_st = btn_small(mut v)
+
+    v.col("crypto_banner", ui.Box { style: warn_box, gap: 6.0 }) { mut v =>
+        v.row("crypto_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.text("crypto_short", "[!] ${blood_vnc.ssh_tunnel.CRYPTO_BANNER_SHORT}", title_st)
+            let lbl = if s.show_crypto_details { "Hide Details" } else { "Why?" }
+            v.button_styled("crypto_more", lbl, toggle_st, Msg.ToggleCryptoDetails)
+        }
+        if s.show_crypto_details {
+            v.text("crypto_detail", blood_vnc.ssh_tunnel.CRYPTO_BANNER_DETAIL, body_st)
+        }
+    }
+}
+
+fn is_macos_titlebar() -> bool {
+    match std.path.host_flavor() {
+        .Posix => true
+        .Windows => false
+    }
+}
+
+fn draw_titlebar_spacer(mut v: ui.View<Msg>) {
+    if is_macos_titlebar() {
+        let tb_st = v.style(ui.Style {
+            bg: .Some(col_surface())
+        })
+        v.row("mac_titlebar_zone", ui.Box { style: tb_st, h: ui.Sizing.fixed(28.0) }) { mut _v => () }
+    }
+}
+
+fn draw_header(s: AppState, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(col_surface())
+        border: .Some(col_border())
+        border_w: 1.0
+        pad: ui.Insets.xy(24.0, 14.0)
+    })
+    let brand_st = v.style(ui.Style {
+        color: .Some(col_text())
+        font: ui.Font.sized(18.0, 0u8)
+    })
+    let accent_st = v.style(ui.Style {
+        color: .Some(col_crimson_hi())
+        font: ui.Font.sized(18.0, 0u8)
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(col_muted())
+        font: ui.Font.sized(12.0, 0u8)
+    })
+    let icon_wrap_st = v.style(ui.Style {
+        bg: .Some(col_card())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 8.0
+        clip_children: true
+    })
+    let p_btn = btn_primary(mut v)
+    let s_btn = btn_secondary(mut v)
+
+    v.row("top_header", ui.Box { style: hdr_st, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+        v.row("brand_left", ui.Box { w: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+            if !s.app_icon_tex.is_none() {
+                v.col("brand_icon_box", ui.Box { style: icon_wrap_st, w: ui.Sizing.fixed(36.0), h: ui.Sizing.fixed(36.0), align: .Center, justify: .Center }) { mut v =>
+                    v.image("brand_icon_img", ui.Size { w: 36.0, h: 36.0 }, s.app_icon_tex)
+                }
+            }
+            v.col("brand_stack", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                v.row("brand_name_row", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("brand_blood", "BLOOD", accent_st)
+                    v.text("brand_vnc", "VNC Viewer", brand_st)
+                }
+                v.text("brand_sub", "Pure-Blood RFB · Tight · ZRLE · Zlib · Hextile", sub_st)
+            }
+        }
+        v.row("brand_actions", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            if s.screen == .Gallery {
+                let snap_lbl = if s.refreshing_snapshots { "Refreshing..." } else { "Refresh Snapshots" }
+                v.button_styled("btn_refresh_all", snap_lbl, s_btn, Msg.RefreshAllSnapshots)
+                v.button_styled("btn_new_conn", "+ New Connection", p_btn, Msg.OpenNewEditor)
+            } else if s.screen == .Editor {
+                v.button_styled("btn_back_gal", "Back to Gallery", s_btn, Msg.CancelEditor)
+            }
+        }
+    }
+}
+
+fn draw_footer(s: AppState, mut v: ui.View<Msg>) {
+    let ftr_st = v.style(ui.Style {
+        bg: .Some(col_surface())
+        border: .Some(col_border())
+        border_w: 1.0
+        pad: ui.Insets.xy(24.0, 9.0)
+    })
+    let stat_st = v.style(ui.Style {
+        color: .Some(col_text())
+        font: ui.Font.sized(11.5, 0u8)
+    })
+    let path_st = v.style(ui.Style {
+        color: .Some(col_muted())
+        font: ui.Font.sized(11.5, 0u8)
+    })
+    v.row("bottom_footer", ui.Box { style: ftr_st, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+        v.text("ftr_status", s.banner_status, stat_st)
+        v.text("ftr_path", "Portable Data: ${s.data_dir}", path_st)
+    }
+}
+
+fn draw_gallery(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = v.style(ui.Style {
+        color: .Some(col_text())
+        font: ui.Font.sized(15.0, 0u8)
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(col_muted())
+        font: ui.Font.sized(12.0, 0u8)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(col_card())
+        hover_bg: .Some(col_card_hover())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+    let preview_empty_st = v.style(ui.Style {
+        bg: .Some(col_input_bg())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.all(12.0)
+    })
+    let preview_img_st = v.style(ui.Style {
+        bg: .Some(col_input_bg())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 6.0
+        clip_children: true
+    })
+    let ssh_badge_st = v.style(ui.Style {
+        bg: .Some(col_ssh_bg())
+        color: .Some(col_ssh_text())
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        font: ui.Font.sized(11.0, 0u8)
+    })
+    let comp_badge_st = v.style(ui.Style {
+        bg: .Some(col_ok_bg())
+        color: .Some(col_ok_text())
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        font: ui.Font.sized(11.0, 0u8)
+    })
+    let p_btn = btn_primary(mut v)
+    let sm_btn = btn_small(mut v)
+    let del_btn = btn_danger_small(mut v)
+
+    v.scroll("gallery_scroll", ui.Box { h: .Fill, pad: ui.Insets.all(24.0), gap: 18.0 }) { mut v =>
+        draw_crypto_banner(s, mut v)
+
+        v.row("gal_bar", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("gal_count", "Saved Connections (${s.store_data.connections.len()})", title_st)
+            v.text("gal_hint", "Click Connect for live 60 FPS GPU view, or Snap to refresh thumbnails", muted_st)
+        }
+
+        if s.store_data.connections.is_empty() {
+            let empty_st = v.style(ui.Style {
+                bg: .Some(col_surface())
+                border: .Some(col_border())
+                border_w: 1.0
+                radius: 12.0
+                pad: ui.Insets.all(40.0)
+            })
+            v.col("empty_state", ui.Box { style: empty_st, align: .Center, gap: 12.0 }) { mut v =>
+                v.text("empty_h", "No saved VNC connections yet", title_st)
+                v.text("empty_p", "Add servers to view multi-connection snapshots, connect with Tight/ZRLE compression, or tunnel via OpenSSH.", muted_st)
+                v.button_styled("empty_add", "+ Add First Connection", p_btn, Msg.OpenNewEditor)
+            }
+        } else {
+            let cols: Vec<ui.GridTrack> = if s.win_w >= 1060.0 {
+                [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+            } else if s.win_w >= 700.0 {
+                [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+            } else {
+                [ui.GridTrack.fr(1.0)]
+            }
+            v.grid("conn_grid", ui.Box { gap: 16.0 }, cols) { mut v =>
+                for i in 0..s.store_data.connections.len() {
+                    let conn = s.store_data.connections[i]
+                    let cid = conn.id.clone()
+                    v.col("card_${cid}", ui.Box { style: card_st, gap: 10.0 }) { mut v =>
+                        // Snapshot thumbnail area
+                        let thumb_opt = s.thumbs.lookup(cid)
+                        match thumb_opt {
+                            .Some(slot) => {
+                                if !slot.tex.is_none() {
+                                    v.col("thumb_wrap_${cid}", ui.Box { style: preview_img_st, align: .Center, justify: .Center, h: ui.Sizing.fixed(180.0) }) { mut v =>
+                                        v.image("thumb_img_${cid}", ui.Size { w: 300.0, h: 176.0 }, slot.tex)
+                                    }
+                                } else {
+                                    v.col("thumb_ph_${cid}", ui.Box { style: preview_empty_st, align: .Center, justify: .Center, h: ui.Sizing.fixed(180.0), gap: 4.0 }) { mut v =>
+                                        v.text("ph_t_${cid}", "No Snapshot Captured", muted_st)
+                                        v.text("ph_s_${cid}", "${conn.host}:${conn.port}", muted_st)
+                                    }
+                                }
+                            }
+                            .None => {
+                                v.col("thumb_ph_${cid}", ui.Box { style: preview_empty_st, align: .Center, justify: .Center, h: ui.Sizing.fixed(180.0), gap: 4.0 }) { mut v =>
+                                    v.text("ph_t_${cid}", "No Snapshot Captured", muted_st)
+                                    v.text("ph_s_${cid}", "${conn.host}:${conn.port}", muted_st)
+                                }
+                            }
+                        }
+
+                        // Name & badges
+                        v.row("card_top_${cid}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                            v.text("card_name_${cid}", conn.name, title_st)
+                            v.row("card_badges_${cid}", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                                if conn.ssh_enabled {
+                                    v.text("badge_ssh_${cid}", "SSH", ssh_badge_st)
+                                }
+                                v.text("badge_comp_${cid}", conn.compression, comp_badge_st)
+                            }
+                        }
+
+                        // Endpoint & status
+                        let addr_line = if conn.ssh_enabled {
+                            let shost = if conn.ssh_host.is_empty() { conn.host } else { conn.ssh_host }
+                            "${conn.host}:${conn.port} via ssh://${shost}:${conn.ssh_port}"
+                        } else {
+                            "${conn.host}:${conn.port}"
+                        }
+                        v.text("card_addr_${cid}", addr_line, muted_st)
+                        let res_part = if conn.last_resolution.is_empty() { "" } else { "${conn.last_resolution} · " }
+                        v.text("card_stat_${cid}", "${res_part}${conn.last_status}", muted_st)
+
+                        // Card action buttons
+                        v.row("card_btns_${cid}", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.button_styled("btn_conn_${cid}", "Connect", p_btn, Msg.ConnectSaved { id: cid.clone() })
+                            v.button_styled("btn_snap_${cid}", "Snap", sm_btn, Msg.RefreshOneSnapshot { id: cid.clone() })
+                            v.button_styled("btn_edit_${cid}", "Edit", sm_btn, Msg.OpenEdit { id: cid.clone() })
+                            v.button_styled("btn_del_${cid}", "Delete", del_btn, Msg.DeleteSaved { id: cid.clone() })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_editor(s: AppState, mut v: ui.View<Msg>) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(col_surface())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(20.0)
+    })
+    let h2_st = v.style(ui.Style {
+        color: .Some(col_text())
+        font: ui.Font.sized(16.0, 0u8)
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(col_muted())
+        font: ui.Font.sized(12.0, 0u8)
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xFCA5A5u32, 1.0))
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let warn_box = v.style(ui.Style {
+        bg: .Some(col_warn_bg())
+        border: .Some(col_warn_border())
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(12.0)
+    })
+    let warn_txt = v.style(ui.Style {
+        color: .Some(col_warn_text())
+        font: ui.Font.sized(12.0, 0u8)
+    })
+    let code_box = v.style(ui.Style {
+        bg: .Some(col_input_bg())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 8.0)
+        color: .Some(col_ssh_text())
+        font: ui.Font.sized(12.0, 0u8)
+    })
+
+    let fspec_fill = field_spec_for(mut v, ui.Sizing.fill())
+    let fspec_port = field_spec_for(mut v, ui.Sizing.fixed(120.0))
+    let p_btn = btn_primary(mut v)
+    let s_btn = btn_secondary(mut v)
+    let active_pill = v.style(ui.Style {
+        bg: .Some(col_crimson())
+        color: .Some(col_text())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font.sized(12.0, 0u8)
+    })
+
+    v.scroll("editor_scroll", ui.Box { h: .Fill, pad: ui.Insets.all(22.0), gap: 16.0 }) { mut v =>
+        v.col("editor_card", ui.Box { style: panel_st, gap: 14.0, max_w: 840.0 }) { mut v =>
+            let title = if s.form.editing_id.is_some() { "Edit VNC Connection" } else { "New VNC Connection" }
+            v.text("ed_title", title, h2_st)
+
+            if !s.form.error_text.is_empty() {
+                v.text("ed_err", s.form.error_text, err_st)
+            }
+
+            // Name
+            v.col("f_name_col", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("l_name", "Connection Name", lbl_st)
+                v.field("f_name", "Connection Name", s.form.name, fspec_fill) { move text => Msg.EditName { v: text } }
+            }
+
+            // Host & Port
+            v.row("f_hp_row", ui.Box { gap: 12.0 }) { mut v =>
+                v.col("f_host_col", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("l_host", "VNC Host (or remote host behind SSH, e.g. 127.0.0.1)", lbl_st)
+                    v.field("f_host", "VNC Host", s.form.host, fspec_fill) { move text => Msg.EditHost { v: text } }
+                }
+                v.col("f_port_col", ui.Box { w: ui.Sizing.fixed(120.0), gap: 4.0 }) { mut v =>
+                    v.text("l_port", "VNC Port", lbl_st)
+                    v.field("f_port", "VNC Port", s.form.port_text, fspec_port) { move text => Msg.EditPort { v: text } }
+                }
+            }
+
+            // VNC Password
+            v.col("f_pw_col", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("l_pw", "VNC Password (optional; RFB Type 2 DES legacy auth — stored in portable connections.json, leave blank if not desired)", lbl_st)
+                v.field("f_pw", "VNC Password", s.form.password, fspec_fill) { move text => Msg.EditPassword { v: text } }
+            }
+
+            // Compression Preset & JPEG Quality
+            v.col("f_comp_col", ui.Box { gap: 6.0 }) { mut v =>
+                v.text("l_comp", "Compression Engine (Pure-Blood RFB Decoders)", lbl_st)
+                v.row("comp_row", ui.Box { gap: 8.0 }) { mut v =>
+                    let presets: [str; 4] = ["Balanced", "High", "Fast", "Raw"]
+                    for i in 0..4u64 {
+                        let pr = presets[i].clone()
+                        let st = if s.form.compression == pr { active_pill } else { s_btn }
+                        v.button_styled("preset_${pr}", pr.clone(), st, Msg.EditCompression { preset: pr })
+                    }
+                }
+                v.row("qual_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.text("l_qual", "Tight JPEG Quality: ${s.form.jpeg_quality}/9", lbl_st)
+                    v.button_styled("q_3", "Low (3)", if s.form.jpeg_quality == 3u8 { active_pill } else { s_btn }, Msg.EditQuality { q: 3u8 })
+                    v.button_styled("q_6", "Balanced (6)", if s.form.jpeg_quality == 6u8 { active_pill } else { s_btn }, Msg.EditQuality { q: 6u8 })
+                    v.button_styled("q_9", "Sharp (9)", if s.form.jpeg_quality == 9u8 { active_pill } else { s_btn }, Msg.EditQuality { q: 9u8 })
+                    let vo_lbl = if s.form.view_only { "View-Only: ON" } else { "View-Only: OFF" }
+                    v.button_styled("ed_vo", vo_lbl, if s.form.view_only { active_pill } else { s_btn }, Msg.ToggleEditViewOnly)
+                }
+            }
+
+            // OpenSSH Tunnel section + explicit Blood Cryptography Callout
+            v.col("ssh_section", ui.Box { style: warn_box, gap: 10.0 }) { mut v =>
+                v.row("ssh_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("ssh_title", blood_vnc.ssh_tunnel.CRYPTO_BANNER_TITLE, warn_txt)
+                    let ssh_lbl = if s.form.ssh_enabled { "OpenSSH Tunnel: ENABLED" } else { "OpenSSH Tunnel: OFF" }
+                    v.button_styled("btn_toggle_ssh", ssh_lbl, if s.form.ssh_enabled { p_btn } else { s_btn }, Msg.ToggleEditSsh)
+                }
+                v.text("ssh_callout", blood_vnc.ssh_tunnel.CRYPTO_BANNER_DETAIL, lbl_st)
+
+                if s.form.ssh_enabled {
+                    v.row("ssh_hp_row", ui.Box { gap: 12.0 }) { mut v =>
+                        v.col("ssh_host_c", ui.Box { gap: 4.0 }) { mut v =>
+                            v.text("l_shost", "SSH Bastion / Server Host", lbl_st)
+                            v.field("f_shost", "SSH Host", s.form.ssh_host, fspec_fill) { move text => Msg.EditSshHost { v: text } }
+                        }
+                        v.col("ssh_port_c", ui.Box { w: ui.Sizing.fixed(120.0), gap: 4.0 }) { mut v =>
+                            v.text("l_sport", "SSH Port", lbl_st)
+                            v.field("f_sport", "SSH Port", s.form.ssh_port_text, fspec_port) { move text => Msg.EditSshPort { v: text } }
+                        }
+                    }
+                    v.row("ssh_uk_row", ui.Box { gap: 12.0 }) { mut v =>
+                        v.col("ssh_user_c", ui.Box { gap: 4.0 }) { mut v =>
+                            v.text("l_suser", "SSH Username", lbl_st)
+                            v.field("f_suser", "SSH User", s.form.ssh_user, fspec_fill) { move text => Msg.EditSshUser { v: text } }
+                        }
+                        v.col("ssh_key_c", ui.Box { gap: 4.0 }) { mut v =>
+                            v.text("l_skey", "Identity Key Path (optional, uses ssh-agent / ~/.ssh default if empty)", lbl_st)
+                            v.field("f_skey", "SSH Key Path", s.form.ssh_key_path, fspec_fill) { move text => Msg.EditSshKey { v: text } }
+                        }
+                    }
+                    let parsed_vnc_port = (std.num.parse_u64(s.form.port_text) ?? 5900u64).to_u16()
+                    let parsed_ssh_port = (std.num.parse_u64(s.form.ssh_port_text) ?? 22u64).to_u16()
+                    let preview = blood_vnc.ssh_tunnel.preview_command(
+                        blood_vnc.ssh_tunnel.SshConfig {
+                            ssh_host: if s.form.ssh_host.is_empty() { s.form.host.clone() } else { s.form.ssh_host.clone() }
+                            ssh_port: parsed_ssh_port
+                            ssh_user: s.form.ssh_user.clone()
+                            ssh_key_path: s.form.ssh_key_path.clone()
+                            remote_vnc_host: if s.form.ssh_host.is_empty() { "127.0.0.1" } else { s.form.host.clone() }
+                            remote_vnc_port: parsed_vnc_port
+                        },
+                        59000u16,
+                    )
+                    v.text("ssh_preview", preview, code_box)
+                }
+            }
+
+            // Save / Cancel buttons
+            v.row("ed_actions", ui.Box { gap: 10.0 }) { mut v =>
+                v.button_styled("btn_save_conn", "Save & Connect", p_btn, Msg.SaveEditor { connect_after: true })
+                v.button_styled("btn_save_only", "Save Profile", s_btn, Msg.SaveEditor { connect_after: false })
+                v.button_styled("btn_cancel_ed", "Cancel", s_btn, Msg.CancelEditor)
+            }
+        }
+    }
+}
+
+fn draw_viewer(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(col_surface())
+        border: .Some(col_border())
+        border_w: 1.0
+        pad: ui.Insets.xy(18.0, 10.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(col_text())
+        font: ui.Font.sized(14.0, 0u8)
+    })
+    let stat_st = v.style(ui.Style {
+        bg: .Some(col_card())
+        border: .Some(col_border())
+        border_w: 1.0
+        color: .Some(col_ok_text())
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(11.0, 0u8)
+    })
+    let ssh_st = v.style(ui.Style {
+        bg: .Some(col_ssh_bg())
+        color: .Some(col_ssh_text())
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(11.0, 0u8)
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(col_muted())
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let stage_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x07080Bu32, 1.0))
+    })
+    let p_btn = btn_primary(mut v)
+    let sm_btn = btn_small(mut v)
+
+    v.col("viewer_root", ui.Box { h: .Fill }) { mut v =>
+        // Session control bar
+        v.row("viewer_bar", ui.Box { style: bar_st, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("vb_left", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.button_styled("btn_disc", "Disconnect", p_btn, Msg.Disconnect)
+                v.text("vb_title", s.active_title, title_st)
+                if s.fb_w > 0u32 && s.fb_h > 0u32 {
+                    v.text("vb_res", "${s.fb_w}x${s.fb_h}", stat_st)
+                }
+                v.text("vb_comp", "${s.encoding_name} · ${s.ratio_text} · ${s.wire_kb} KB", stat_st)
+                if s.active_ssh {
+                    v.text("vb_ssh", "OpenSSH Tunnel", ssh_st)
+                }
+            }
+            v.row("vb_right", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.button_styled("btn_snap_now", "Snapshot", sm_btn, Msg.CaptureSnapshot)
+                v.button_styled("btn_refresh_now", "Refresh", sm_btn, Msg.RequestRefresh)
+                v.button_styled("btn_cad", "Ctrl+Alt+Del", sm_btn, Msg.SendCtrlAltDel)
+                let fit_lbl = if s.fit_to_window { "Scale: Fit" } else { "Scale: 1:1" }
+                v.button_styled("btn_fit", fit_lbl, sm_btn, Msg.ToggleFitScale)
+                let vo_lbl = if s.active_view_only { "View-Only" } else { "Interactive" }
+                v.button_styled("btn_vo", vo_lbl, sm_btn, Msg.ToggleViewerViewOnly)
+            }
+        }
+
+        // Main remote desktop stage
+        v.col("viewer_stage", ui.Box { style: stage_st, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if !s.live_tex.is_none() && s.fb_w > 0u32 && s.fb_h > 0u32 {
+                let avail_w = if s.win_w > 40.0 { s.win_w - 24.0 } else { 800.0 }
+                let avail_h = if s.win_h > 100.0 { s.win_h - 68.0 } else { 600.0 }
+                let disp_w = s.fb_w.to_f32()
+                let disp_h = s.fb_h.to_f32()
+                if s.fit_to_window {
+                    let sx = avail_w / disp_w
+                    let sy = avail_h / disp_h
+                    let scale = if sx < sy { sx } else { sy }
+                    disp_w = disp_w * scale
+                    disp_h = disp_h * scale
+                }
+                let fb_w = s.fb_w
+                let fb_h = s.fb_h
+                let cur_mask = s.mouse_mask
+                v.col("vnc_surface", ui.Box { w: ui.Sizing.fixed(disp_w), h: ui.Sizing.fixed(disp_h) }) { mut v =>
+                    v.image("vnc_fb_img", ui.Size { w: disp_w, h: disp_h }, s.live_tex)
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button, .. } => {
+                            let bit: u8 = match button {
+                                .Left => 1u8
+                                .Middle => 2u8
+                                .Right => 4u8
+                            }
+                            let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
+                            ui.Reply.Send(Msg.ViewportPointer { mask: cur_mask | bit, rx, ry })
+                        }
+                        .Up { button } => {
+                            let bit: u8 = match button {
+                                .Left => 1u8
+                                .Middle => 2u8
+                                .Right => 4u8
+                            }
+                            let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
+                            ui.Reply.Send(Msg.ViewportPointer { mask: cur_mask & (255u8 ^ bit), rx, ry })
+                        }
+                        .Move => {
+                            let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
+                            ui.Reply.Send(Msg.ViewportPointer { mask: cur_mask, rx, ry })
+                        }
+                        .Wheel { dx, dy, .. } => {
+                            let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
+                            ui.Reply.Send(Msg.ViewportWheel { dy, dx, rx, ry })
+                        }
+                        .Key { key, .. } => {
+                            ui.Reply.Send(Msg.ViewportKey { down: true, key, shift: ev.mods.shift })
+                        }
+                        .KeyUp { key } => {
+                            ui.Reply.Send(Msg.ViewportKey { down: false, key, shift: ev.mods.shift })
+                        }
+                        .Mods => {
+                            ui.Reply.Send(Msg.ViewportMods { mods: ev.mods })
+                        }
+                        .Text { text } => {
+                            ui.Reply.Send(Msg.ViewportText { text: text.clone() })
+                        }
+                        _ => ui.Reply.Pass
+                    }
+                }
+            } else {
+                v.col("viewer_wait", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("vw_stat", s.active_status, title_st)
+                    v.text("vw_sub", blood_vnc.ssh_tunnel.CRYPTO_BANNER_SHORT, muted_st)
+                }
+            }
+        }
+    }
+}
+
+fn draw(win_id: ui.app.Main, s: AppState, mut v: ui.View<Msg>) {
+    let _ = win_id
+    let root_st = v.style(ui.Style { bg: .Some(col_bg()) })
+    v.col("app_root", ui.Box { style: root_st, h: .Fill }) { mut v =>
+        draw_titlebar_spacer(mut v)
+        if s.screen != .Viewer {
+            draw_header(s, mut v)
+        }
+        match s.screen {
+            .Gallery => draw_gallery(s, mut v)
+            .Editor => draw_editor(s, mut v)
+            .Viewer => draw_viewer(s, mut v)
+        }
+        if s.screen != .Viewer {
+            draw_footer(s, mut v)
+        }
+    }
+}
+
+fn start_connect(mut s: AppState, move profile: blood_vnc.storage.ConnectionProfile) {
+    s.screen = .Viewer
+    s.active_conn_id = profile.id.clone()
+    s.active_title = profile.name.clone()
+    s.active_status = if profile.ssh_enabled {
+        "Launching OpenSSH tunnel..."
+    } else {
+        "Connecting to ${profile.host}:${profile.port}..."
+    }
+    s.active_connected = false
+    s.active_ssh = profile.ssh_enabled
+    s.active_view_only = profile.view_only
+    s.fb_w = 0u32
+    s.fb_h = 0u32
+    s.ratio_text = "1.0x"
+    s.encoding_name = "-"
+    s.wire_kb = 0u64
+    s.frame_count = 0u64
+    s.mouse_mask = 0u8
+    s.last_mods = ui.Mods {}
+    s.out_vnc.push(blood_vnc.worker.SessionCmd.Connect { profile })
+}
+
+priv fn sync_mod_key(mut s: AppState, prev: bool, now: bool, sym: u32) {
+    if prev != now {
+        s.out_vnc.push(blood_vnc.worker.SessionCmd.Key { down: now, keysym: sym })
+    }
+}
+
+fn on_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .OpenNewEditor => {
+            s.form = EditorForm.new_blank()
+            s.screen = .Editor
+        }
+        .OpenEdit { id } => {
+            if find_profile_index(s.store_data.connections, id) is .Some(ix) {
+                s.form = EditorForm.from_profile(s.store_data.connections[ix].clone())
+                s.screen = .Editor
+            }
+        }
+        .CancelEditor => {
+            s.screen = .Gallery
+        }
+        .ToggleCryptoDetails => {
+            s.show_crypto_details = !s.show_crypto_details
+        }
+        .RefreshAllSnapshots => {
+            if !s.refreshing_snapshots && !s.store_data.connections.is_empty() {
+                s.refreshing_snapshots = true
+                s.banner_status = "Peeking ${s.store_data.connections.len()} saved connections..."
+                s.out_snap.push(blood_vnc.worker.SnapCmd.RefreshAll {
+                    profiles: s.store_data.connections.clone()
+                })
+            }
+        }
+        .RefreshOneSnapshot { id } => {
+            if find_profile_index(s.store_data.connections, id) is .Some(ix) {
+                let p = s.store_data.connections[ix].clone()
+                s.refreshing_snapshots = true
+                s.banner_status = "Capturing snapshot for ${p.name}..."
+                s.out_snap.push(blood_vnc.worker.SnapCmd.RefreshOne { profile: p })
+            }
+        }
+        .ConnectSaved { id } => {
+            if find_profile_index(s.store_data.connections, id) is .Some(ix) {
+                let p = s.store_data.connections[ix].clone()
+                start_connect(mut s, move p)
+            }
+        }
+        .DeleteSaved { id } => {
+            if find_profile_index(s.store_data.connections, id) is .Some(ix) {
+                let next_list: Vec<blood_vnc.storage.ConnectionProfile> = []
+                for i in 0..s.store_data.connections.len() {
+                    if i != ix {
+                        next_list.push(s.store_data.connections[i].clone())
+                    }
+                }
+                s.store_data.connections = next_list
+                s.deleted_ids.push(id)
+                s.store_dirty = true
+                s.banner_status = "Deleted connection profile"
+            }
+        }
+        .EditName { v } => s.form.name = v
+        .EditHost { v } => s.form.host = v
+        .EditPort { v } => s.form.port_text = v
+        .EditPassword { v } => s.form.password = v
+        .EditCompression { preset } => s.form.compression = preset
+        .EditQuality { q } => s.form.jpeg_quality = q
+        .ToggleEditViewOnly => s.form.view_only = !s.form.view_only
+        .ToggleEditSsh => s.form.ssh_enabled = !s.form.ssh_enabled
+        .EditSshHost { v } => s.form.ssh_host = v
+        .EditSshPort { v } => s.form.ssh_port_text = v
+        .EditSshUser { v } => s.form.ssh_user = v
+        .EditSshKey { v } => s.form.ssh_key_path = v
+        .SaveEditor { connect_after } => {
+            let host = s.form.host.trim()
+            if host.is_empty() {
+                s.form.error_text = "VNC Host is required."
+                return
+            }
+            let vnc_port_u64 = try {
+                std.num.parse_u64(s.form.port_text.trim())?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    s.form.error_text = "VNC Port must be a number (1-65535)."
+                    return
+                }
+            }
+            if vnc_port_u64 == 0u64 || vnc_port_u64 > 65535u64 {
+                s.form.error_text = "VNC Port must be between 1 and 65535."
+                return
+            }
+            let ssh_port_u64 = std.num.parse_u64(s.form.ssh_port_text.trim()) ?? 22u64
+            let ssh_port: u16 = if ssh_port_u64 == 0u64 || ssh_port_u64 > 65535u64 { 22u16 } else { ssh_port_u64.to_u16() }
+            let name = if s.form.name.trim().is_empty() { host.clone() } else { s.form.name.trim() }
+
+            let saved_profile = match s.form.editing_id {
+                .Some(existing_id) => {
+                    let prev_res = ""
+                    let prev_stat = "Saved"
+                    let prev_epoch = 0i64
+                    if find_profile_index(s.store_data.connections, existing_id) is .Some(ix) {
+                        prev_res = s.store_data.connections[ix].last_resolution.clone()
+                        prev_stat = s.store_data.connections[ix].last_status.clone()
+                        prev_epoch = s.store_data.connections[ix].last_snapshot_epoch_s
+                    }
+                    let prof = blood_vnc.storage.ConnectionProfile {
+                        id: existing_id.clone()
+                        name
+                        host
+                        port: vnc_port_u64.to_u16()
+                        password: s.form.password.clone()
+                        ssh_enabled: s.form.ssh_enabled
+                        ssh_host: s.form.ssh_host.trim()
+                        ssh_port
+                        ssh_user: s.form.ssh_user.trim()
+                        ssh_key_path: s.form.ssh_key_path.trim()
+                        compression: s.form.compression.clone()
+                        jpeg_quality: s.form.jpeg_quality
+                        view_only: s.form.view_only
+                        last_resolution: prev_res
+                        last_status: prev_stat
+                        last_snapshot_epoch_s: prev_epoch
+                    }
+                    if find_profile_index(s.store_data.connections, existing_id) is .Some(ix) {
+                        s.store_data.connections[ix] = prof.clone()
+                    } else {
+                        s.store_data.connections.push(prof.clone())
+                    }
+                    prof
+                }
+                .None => {
+                    let new_id = "conn_${s.store_data.next_id}"
+                    s.store_data.next_id += 1u64
+                    let prof = blood_vnc.storage.ConnectionProfile {
+                        id: new_id
+                        name
+                        host
+                        port: vnc_port_u64.to_u16()
+                        password: s.form.password.clone()
+                        ssh_enabled: s.form.ssh_enabled
+                        ssh_host: s.form.ssh_host.trim()
+                        ssh_port
+                        ssh_user: s.form.ssh_user.trim()
+                        ssh_key_path: s.form.ssh_key_path.trim()
+                        compression: s.form.compression.clone()
+                        jpeg_quality: s.form.jpeg_quality
+                        view_only: s.form.view_only
+                        last_resolution: ""
+                        last_status: "Saved"
+                        last_snapshot_epoch_s: 0i64
+                    }
+                    s.store_data.connections.push(prof.clone())
+                    prof
+                }
+            }
+
+            s.store_dirty = true
+            s.banner_status = "Saved '${saved_profile.name}' to portable storage"
+            if connect_after {
+                start_connect(mut s, move saved_profile)
+            } else {
+                s.screen = .Gallery
+            }
+        }
+        .Disconnect => {
+            s.out_vnc.push(blood_vnc.worker.SessionCmd.Disconnect)
+            s.active_connected = false
+            s.screen = .Gallery
+            s.banner_status = "Disconnected"
+        }
+        .CaptureSnapshot => {
+            s.out_vnc.push(blood_vnc.worker.SessionCmd.CaptureSnapshot)
+        }
+        .RequestRefresh => {
+            s.out_vnc.push(blood_vnc.worker.SessionCmd.RequestFullRefresh)
+        }
+        .SendCtrlAltDel => {
+            if !s.active_view_only {
+                s.out_vnc.push(blood_vnc.worker.SessionCmd.Key { down: true, keysym: blood_vnc.keysym.KEY_CONTROL_L })
+                s.out_vnc.push(blood_vnc.worker.SessionCmd.Key { down: true, keysym: blood_vnc.keysym.KEY_ALT_L })
+                s.out_vnc.push(blood_vnc.worker.SessionCmd.Key { down: true, keysym: blood_vnc.keysym.KEY_DELETE })
+                s.out_vnc.push(blood_vnc.worker.SessionCmd.Key { down: false, keysym: blood_vnc.keysym.KEY_DELETE })
+                s.out_vnc.push(blood_vnc.worker.SessionCmd.Key { down: false, keysym: blood_vnc.keysym.KEY_ALT_L })
+                s.out_vnc.push(blood_vnc.worker.SessionCmd.Key { down: false, keysym: blood_vnc.keysym.KEY_CONTROL_L })
+            }
+        }
+        .ToggleFitScale => {
+            s.fit_to_window = !s.fit_to_window
+        }
+        .ToggleViewerViewOnly => {
+            s.active_view_only = !s.active_view_only
+        }
+        .ViewportPointer { mask, rx, ry } => {
+            s.mouse_mask = mask
+            if !s.active_view_only && s.active_connected {
+                s.out_vnc.push(blood_vnc.worker.SessionCmd.Pointer { mask, x: rx, y: ry })
+            }
+        }
+        .ViewportWheel { dy, dx, rx, ry } => {
+            if !s.active_view_only && s.active_connected {
+                let btn: u8 = if dy > 0.0 {
+                    8u8 // RFB button 4 (scroll up)
+                } else if dy < 0.0 {
+                    16u8 // RFB button 5 (scroll down)
+                } else if dx < 0.0 {
+                    32u8 // RFB button 6 (scroll left)
+                } else if dx > 0.0 {
+                    64u8 // RFB button 7 (scroll right)
+                } else {
+                    0u8
+                }
+                if btn != 0u8 {
+                    s.out_vnc.push(blood_vnc.worker.SessionCmd.Pointer { mask: s.mouse_mask | btn, x: rx, y: ry })
+                    s.out_vnc.push(blood_vnc.worker.SessionCmd.Pointer { mask: s.mouse_mask, x: rx, y: ry })
+                }
+            }
+        }
+        .ViewportKey { down, key, shift } => {
+            if !s.active_view_only && s.active_connected {
+                let sym = blood_vnc.keysym.ui_key_to_keysym(key, shift)
+                if sym != 0u32 {
+                    s.out_vnc.push(blood_vnc.worker.SessionCmd.Key { down, keysym: sym })
+                }
+            }
+        }
+        .ViewportMods { mods } => {
+            if !s.active_view_only && s.active_connected {
+                sync_mod_key(mut s, s.last_mods.shift, mods.shift, blood_vnc.keysym.KEY_SHIFT_L)
+                sync_mod_key(mut s, s.last_mods.ctrl, mods.ctrl, blood_vnc.keysym.KEY_CONTROL_L)
+                sync_mod_key(mut s, s.last_mods.opt, mods.opt, blood_vnc.keysym.KEY_ALT_L)
+                sync_mod_key(mut s, s.last_mods.cmd, mods.cmd, blood_vnc.keysym.KEY_SUPER_L)
+            }
+            s.last_mods = mods
+        }
+        .ViewportText { text } => {
+            if !s.active_view_only && s.active_connected {
+                for ch in text.chars() {
+                    let sym = blood_vnc.keysym.unicode_to_keysym(ch)
+                    if sym != 0u32 {
+                        s.out_vnc.push(blood_vnc.worker.SessionCmd.Key { down: true, keysym: sym })
+                        s.out_vnc.push(blood_vnc.worker.SessionCmd.Key { down: false, keysym: sym })
+                    }
+                }
+            }
+        }
+        .WindowResized { w, h } => {
+            s.win_w = w
+            s.win_h = h
+        }
+        .PollTick => ()
+        .QuitApp => {
+            s.want_quit = true
+            cmds.quit()
+        }
+    }
+}
+
+fn upload_pending_textures(
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    mut state: AppState,
+) -> bool needs { ui.WindowHost } {
+    let changed = false
+
+    // Upload app header icon once if queued
+    let icon_opt = std.mem.take(mut state.pending_app_icon)
+    if icon_opt is .Some((iw, ih, irgba)) {
+        let new_icon = ui.ImageId.none()
+        let ok = r.with_window(ui.app.Main {}) { mut sh =>
+            new_icon = sh.upload_image(irgba, iw.to_u64(), ih.to_u64())
+        }
+        if ok && !new_icon.is_none() {
+            state.app_icon_tex = new_icon
+            changed = true
+        }
+    }
+
+    // Upload latest live VNC frame (drop older queued frames for zero lag!)
+    let live_opt = std.mem.take(mut state.pending_live_frame)
+    if live_opt is .Some((w, h, rgba)) {
+        let prev_tex = state.live_tex
+        let new_tex = prev_tex
+        let ok = r.with_window(ui.app.Main {}) { mut sh =>
+            if prev_tex.is_none() {
+                new_tex = sh.upload_image(rgba, w.to_u64(), h.to_u64())
+            } else {
+                new_tex = sh.replace_image(prev_tex, rgba, w.to_u64(), h.to_u64())
+            }
+        }
+        if ok {
+            state.live_tex = new_tex
+            state.fb_w = w
+            state.fb_h = h
+            changed = true
+        }
+    }
+
+    // Upload any pending gallery snapshot thumbnails
+    if !state.pending_thumbs.is_empty() {
+        let items = std.mem.take(mut state.pending_thumbs)
+        for i in 0..items.len() {
+            let item = items[i]
+            let prev_opt = state.thumbs.lookup(item.conn_id)
+            let new_id = ui.ImageId.none()
+            let ok = r.with_window(ui.app.Main {}) { mut sh =>
+                match prev_opt {
+                    .Some(slot) => {
+                        if slot.tex.is_none() {
+                            new_id = sh.upload_image(item.rgba, item.w.to_u64(), item.h.to_u64())
+                        } else {
+                            new_id = sh.replace_image(slot.tex, item.rgba, item.w.to_u64(), item.h.to_u64())
+                        }
+                    }
+                    .None => {
+                        new_id = sh.upload_image(item.rgba, item.w.to_u64(), item.h.to_u64())
+                    }
+                }
+            }
+            if ok {
+                state.thumbs.insert(item.conn_id.clone(), ThumbSlot { tex: new_id, w: item.w, h: item.h })
+                changed = true
+            }
+        }
+    }
+
+    changed
+}
+
+priv fn try_load_app_icon() -> Option<(u32, u32, Vec<u8>)> needs { std.sys.Fs, std.sys.Process } {
+    let candidates: Vec<str> = []
+    let exe_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if exe_opt is .Some(exe) {
+        let dir_opt: Option<str> = try {
+            .Some(std.path.parent(exe)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if dir_opt is .Some(dir) {
+            if dir.ends_with("/Contents/MacOS") {
+                let res_opt: Option<str> = try {
+                    let contents = std.path.parent(dir)?
+                    .Some(std.path.join(contents, "Resources"))
+                } catch {
+                    NotFound { .. } => .None
+                }
+                if res_opt is .Some(res_dir) {
+                    candidates.push(std.path.join(res_dir, "app-icon-64.png"))
+                }
+            }
+            candidates.push(std.path.join(dir, "app-icon-64.png"))
+            candidates.push(std.path.join(dir, "assets/app-icon-64.png"))
+        }
+    }
+    candidates.push("assets/app-icon-64.png")
+
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        let exists = std.sys.Fs.exists(p) ?? false
+        if exists {
+            let raw_res = try std.sys.Fs.read(p)
+            if move raw_res is .Ok(bytes) {
+                let img_res = try image.png_decode(bytes, image.Caps.default(), image.PngConversion.Libpng)
+                if move img_res is .Ok(img) {
+                    return .Some((img.w, img.h, img.pixels))
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let data_dir = blood_vnc.storage.resolve_data_dir()
+        let store = blood_vnc.storage.PortableStore.open(data_dir)
+        let loaded = store.load()
+
+        let state = AppState {
+            data_dir: store.data_dir.clone()
+            store_data: loaded
+            pending_app_icon: try_load_app_icon()
+        }
+
+        // Queue any cached PNG snapshots on disk for initial GPU upload
+        for i in 0..state.store_data.connections.len() {
+            let cid = state.store_data.connections[i].id.clone()
+            if store.load_snapshot(cid) is .Some(img) {
+                state.pending_thumbs.push(PendingThumb {
+                    conn_id: cid
+                    w: img.w
+                    h: img.h
+                    rgba: img.pixels
+                })
+            }
+        }
+
+        scope {
+            let vnc_cmd_ch = std.sync.Channel.new<blood_vnc.worker.SessionCmd>(64u64)
+            let vnc_evt_ch = std.sync.Channel.new<blood_vnc.worker.SessionEvent>(16u64)
+            let snap_cmd_ch = std.sync.Channel.new<blood_vnc.worker.SnapCmd>(16u64)
+            let snap_evt_ch = std.sync.Channel.new<blood_vnc.worker.SnapEvent>(64u64)
+
+            let vnc_cmd_sink = vnc_cmd_ch.sink()
+            let vnc_evt_sink = vnc_evt_ch.sink()
+            let snap_cmd_sink = snap_cmd_ch.sink()
+            let snap_evt_sink = snap_evt_ch.sink()
+
+            let vnc_store = blood_vnc.storage.PortableStore {
+                data_dir: store.data_dir.clone()
+                config_path: store.config_path.clone()
+                snapshots_dir: store.snapshots_dir.clone()
+            }
+            let snap_store = blood_vnc.storage.PortableStore {
+                data_dir: store.data_dir.clone()
+                config_path: store.config_path.clone()
+                snapshots_dir: store.snapshots_dir.clone()
+            }
+
+            let vnc_task = fork {
+                blood_vnc.worker.session_worker_loop(vnc_store, vnc_cmd_ch, vnc_evt_sink)
+            }
+            let snap_task = fork {
+                blood_vnc.worker.snapshot_worker_loop(snap_store, snap_cmd_ch, snap_evt_sink)
+            }
+
+            let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+            runner.set_quit_policy(.LastWindowClosed)
+            runner.set_idle_wait_ms(16u64)
+
+            while runner.next(mut state, shell, draw, on_msg) {
+                let ui_dirty = false
+
+                // 1. Persist store & snapshot deletions
+                if !state.deleted_ids.is_empty() {
+                    let dels = std.mem.take(mut state.deleted_ids)
+                    for i in 0..dels.len() {
+                        let cid = dels[i]
+                        let _ = store.delete_snapshot(cid)
+                        if state.thumbs.remove(cid) is .Some(slot) {
+                            if !slot.tex.is_none() {
+                                let _ = runner.with_window(ui.app.Main {}) { mut sh =>
+                                    sh.release_image(slot.tex)
+                                }
+                            }
+                        }
+                    }
+                }
+                if state.store_dirty {
+                    state.store_dirty = false
+                    try {
+                        store.save(state.store_data.clone())?
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            state.banner_status = "Failed to save connections.json: ${kind.message()}"
+                        }
+                    }
+                }
+
+                // 2. Forward UI commands to background workers
+                if !state.out_vnc.is_empty() {
+                    let cmds_v = std.mem.take(mut state.out_vnc)
+                    for i in 0..cmds_v.len() {
+                        let _ = vnc_cmd_sink.try_send(cmds_v[i].clone())
+                    }
+                }
+                if !state.out_snap.is_empty() {
+                    let cmds_s = std.mem.take(mut state.out_snap)
+                    for i in 0..cmds_s.len() {
+                        let _ = snap_cmd_sink.try_send(cmds_s[i].clone())
+                    }
+                }
+
+                // 3. Drain incoming VNC session events
+                loop {
+                    match vnc_evt_ch.try_recv() {
+                        .Ok(ev) => {
+                            ui_dirty = true
+                            match move ev {
+                                .Connecting { status, .. } => {
+                                    state.active_status = status
+                                }
+                                .Connected { conn_id, desktop_name, w, h, ssh_used } => {
+                                    state.active_connected = true
+                                    state.active_ssh = ssh_used
+                                    if !desktop_name.is_empty() {
+                                        state.active_title = desktop_name
+                                    }
+                                    state.active_status = "Connected (${w}x${h})"
+                                    if find_profile_index(state.store_data.connections, conn_id) is .Some(ix) {
+                                        state.store_data.connections[ix].last_resolution = "${w}x${h}"
+                                        state.store_data.connections[ix].last_status = if ssh_used { "Online (SSH)" } else { "Online" }
+                                        state.store_dirty = true
+                                    }
+                                }
+                                .Frame { w, h, rgba, ratio_text, encoding_name, wire_kb, frame_count, .. } => {
+                                    state.pending_live_frame = .Some((w, h, rgba))
+                                    state.ratio_text = ratio_text
+                                    state.encoding_name = encoding_name
+                                    state.wire_kb = wire_kb
+                                    state.frame_count = frame_count
+                                }
+                                .SnapshotSaved { conn_id, w, h, rgba, resolution, epoch_s } => {
+                                    state.pending_thumbs.push(PendingThumb { conn_id: conn_id.clone(), w, h, rgba })
+                                    if find_profile_index(state.store_data.connections, conn_id) is .Some(ix) {
+                                        state.store_data.connections[ix].last_resolution = resolution
+                                        state.store_data.connections[ix].last_snapshot_epoch_s = epoch_s
+                                        state.store_dirty = true
+                                    }
+                                    state.banner_status = "Snapshot saved to portable storage"
+                                }
+                                .Disconnected { conn_id, reason } => {
+                                    state.active_connected = false
+                                    state.active_status = reason.clone()
+                                    if state.screen == .Viewer {
+                                        state.banner_status = reason
+                                    }
+                                    if find_profile_index(state.store_data.connections, conn_id) is .Some(ix) {
+                                        state.store_data.connections[ix].last_status = "Disconnected"
+                                        state.store_dirty = true
+                                    }
+                                }
+                                .Error { conn_id, message } => {
+                                    state.active_connected = false
+                                    state.active_status = message.clone()
+                                    state.banner_status = message.clone()
+                                    if find_profile_index(state.store_data.connections, conn_id) is .Some(ix) {
+                                        state.store_data.connections[ix].last_status = message
+                                        state.store_dirty = true
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+
+                // 4. Drain incoming Snapshot Peeker events
+                loop {
+                    match snap_evt_ch.try_recv() {
+                        .Ok(ev) => {
+                            ui_dirty = true
+                            match move ev {
+                                .Started { total } => {
+                                    state.refreshing_snapshots = true
+                                    state.banner_status = "Refreshing $total snapshot(s)..."
+                                }
+                                .CardProgress { conn_id, status } => {
+                                    if find_profile_index(state.store_data.connections, conn_id) is .Some(ix) {
+                                        state.store_data.connections[ix].last_status = status
+                                    }
+                                }
+                                .CardUpdated { conn_id, w, h, rgba, resolution, status, epoch_s } => {
+                                    state.pending_thumbs.push(PendingThumb { conn_id: conn_id.clone(), w, h, rgba })
+                                    if find_profile_index(state.store_data.connections, conn_id) is .Some(ix) {
+                                        state.store_data.connections[ix].last_resolution = resolution
+                                        state.store_data.connections[ix].last_status = status
+                                        state.store_data.connections[ix].last_snapshot_epoch_s = epoch_s
+                                        state.store_dirty = true
+                                    }
+                                }
+                                .CardFailed { conn_id, status } => {
+                                    if find_profile_index(state.store_data.connections, conn_id) is .Some(ix) {
+                                        state.store_data.connections[ix].last_status = status
+                                        state.store_dirty = true
+                                    }
+                                }
+                                .Finished { ok, failed } => {
+                                    state.refreshing_snapshots = false
+                                    state.banner_status = "Snapshots refreshed: $ok ok, $failed failed"
+                                }
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+
+                // 5. Upload any new GPU textures & trigger repaint
+                if upload_pending_textures(mut runner, mut state) || ui_dirty {
+                    runner.invalidate(ui.app.Main {})
+                }
+
+                if state.want_quit {
+                    runner.request_quit()
+                    break
+                }
+            }
+
+            // Graceful shutdown
+            let _ = vnc_cmd_sink.try_send(blood_vnc.worker.SessionCmd.Shutdown)
+            let _ = snap_cmd_sink.try_send(blood_vnc.worker.SnapCmd.Shutdown)
+            std.sync.Sink.release(move vnc_cmd_sink)
+            std.sync.Sink.release(move snap_cmd_sink)
+            std.sync.Channel.close(vnc_cmd_ch)
+            std.sync.Channel.close(snap_cmd_ch)
+
+            runner.close()
+
+            std.tasks.Task.join_ok(move vnc_task)
+            std.tasks.Task.join_ok(move snap_task)
+
+            std.sync.Sink.release(move vnc_evt_sink)
+            std.sync.Sink.release(move snap_evt_sink)
+            std.sync.Channel.release(move vnc_cmd_ch)
+            std.sync.Channel.release(move vnc_evt_ch)
+            std.sync.Channel.release(move snap_cmd_ch)
+            std.sync.Channel.release(move snap_evt_ch)
+        }
+
+        0u8
+    }
+}

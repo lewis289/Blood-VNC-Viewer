@@ -1,0 +1,500 @@
+namespace blood_vnc.zlib_stream
+
+// Pure-Blood stateful streaming RFC 1950 / RFC 1951 (Zlib / Deflate) inflater.
+//
+// VNC compressed encodings (Zlib #6, ZRLE #16, and Tight #7's 4 independent zlib
+// streams) keep ONE persistent LZ77 32 KiB sliding window across multiple
+// rectangles separated by Z_SYNC_FLUSH markers (empty stored block 00 00 FF FF).
+// `std.compress.deflate` is one-shot, so we implement a fast pure-Blood streaming
+// inflater here with persistent ring window + 9-bit primary Huffman lookup tables.
+
+@derive(Copy, Eq, Show)
+pub enum InflateError {
+    MalformedHeader
+    UnsupportedDict
+    InvalidBlockType
+    StoredLenMismatch
+    InvalidHuffman
+    InvalidDistance
+    Truncated
+    OutputLimitExceeded
+}
+
+const WIN_SIZE: u64 = 32768u64
+const WIN_MASK: u64 = 32767u64
+const FAST_BITS: u64 = 9u64
+const FAST_SIZE: u64 = 512u64
+const FAST_MASK: u64 = 511u64
+
+const LEN_BASE: [u16; 29] = [
+    3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16,
+    11u16, 13u16, 15u16, 17u16, 19u16, 23u16, 27u16, 31u16,
+    35u16, 43u16, 51u16, 59u16, 67u16, 83u16, 99u16, 115u16,
+    131u16, 163u16, 195u16, 227u16, 258u16
+]
+
+const LEN_EXTRA: [u8; 29] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8,
+    3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8,
+    5u8, 5u8, 5u8, 5u8, 0u8
+]
+
+const DIST_BASE: [u16; 30] = [
+    1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 9u16, 13u16,
+    17u16, 25u16, 33u16, 49u16, 65u16, 97u16, 129u16, 193u16,
+    257u16, 385u16, 513u16, 769u16, 1025u16, 1537u16, 2049u16, 3073u16,
+    4097u16, 6145u16, 8193u16, 12289u16, 16385u16, 24577u16
+]
+
+const DIST_EXTRA: [u8; 30] = [
+    0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8,
+    3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8,
+    7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8,
+    11u8, 11u8, 12u8, 12u8, 13u8, 13u8
+]
+
+const CL_ORDER: [u8; 19] = [
+    16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8,
+    10u8, 5u8, 11u8, 4u8, 12u8, 3u8, 13u8, 2u8,
+    14u8, 1u8, 15u8
+]
+
+// Huffman decoding table:
+// fast[idx] packs (bits << 16) | symbol when bits <= 9, else 0.
+// Fallback canonical decode handles lengths 10..15.
+priv struct HuffTable {
+    fast: Vec<u32>
+    counts: [u16; 16]
+    symbols: Vec<u16>
+    max_bits: u64
+}
+
+priv fn HuffTable.empty() -> HuffTable {
+    HuffTable {
+        fast: Vec.filled<u32>(FAST_SIZE, 0u32)
+        counts: [0u16; 16]
+        symbols: []
+        max_bits: 0u64
+    }
+}
+
+priv fn reverse_low_bits(code: u32, len: u64) -> u32 {
+    let c = code
+    let r: u32 = 0u32
+    let i: u64 = 0u64
+    while i < len {
+        r = (r << 1u32) | (c & 1u32)
+        c = c >> 1u32
+        i += 1u64
+    }
+    r
+}
+
+priv fn build_huff(lengths: [u8], num_syms: u64) -> HuffTable fails { InflateError } {
+    let counts: [u16; 16] = [0u16; 16]
+    let max_bits: u64 = 0u64
+    for i in 0..num_syms {
+        let l = lengths[i].to_u64()
+        if l > 15u64 {
+            fail .InvalidHuffman
+        }
+        if l > 0u64 {
+            counts[l] = counts[l] + 1u16
+            if l > max_bits {
+                max_bits = l
+            }
+        }
+    }
+
+    let fast = Vec.filled<u32>(FAST_SIZE, 0u32)
+    if max_bits == 0u64 {
+        return HuffTable { fast, counts, symbols: [], max_bits: 0u64 }
+    }
+
+    // Check over-subscribed Kraft inequality and compute first codes + offsets
+    let left: i64 = 1i64
+    let offsets: [u16; 16] = [0u16; 16]
+    let next_code: [u32; 16] = [0u32; 16]
+    let total_syms: u64 = 0u64
+    let code: u32 = 0u32
+    for bits in 1..=15u64 {
+        left = left * 2i64 - counts[bits].to_i64()
+        if left < 0i64 {
+            fail .InvalidHuffman
+        }
+        offsets[bits] = total_syms.to_u16()
+        total_syms += counts[bits].to_u64()
+        code = (code + counts[bits - 1u64].to_u32()) << 1u32
+        next_code[bits] = code
+    }
+
+    let symbols = Vec.filled<u16>(total_syms, 0u16)
+    let cur_off = offsets
+    for sym in 0..num_syms {
+        let l = lengths[sym].to_u64()
+        if l > 0u64 {
+            let idx = cur_off[l].to_u64()
+            symbols[idx] = sym.to_u16()
+            cur_off[l] = cur_off[l] + 1u16
+
+            let c = next_code[l]
+            next_code[l] = c + 1u32
+
+            if l <= FAST_BITS {
+                let rev = reverse_low_bits(c, l).to_u64()
+                let step = 1u64 << l
+                let entry = (l.to_u32() << 16u32) | sym.to_u32()
+                let pos = rev
+                while pos < FAST_SIZE {
+                    fast[pos] = entry
+                    pos += step
+                }
+            }
+        }
+    }
+
+    HuffTable { fast, counts, symbols, max_bits }
+}
+
+priv fn build_fixed_litlen() -> HuffTable fails { InflateError } {
+    let lens = Vec.filled<u8>(288u64, 0u8)
+    for i in 0..144u64 { lens[i] = 8u8 }
+    for i in 144..256u64 { lens[i] = 9u8 }
+    for i in 256..280u64 { lens[i] = 7u8 }
+    for i in 280..288u64 { lens[i] = 8u8 }
+    build_huff(lens, 288u64)?
+}
+
+priv fn build_fixed_dist() -> HuffTable fails { InflateError } {
+    let lens = Vec.filled<u8>(32u64, 5u8)
+    build_huff(lens, 32u64)?
+}
+
+@derive(Copy)
+priv struct BitReader {
+    at: u64
+    buf: u64
+    nb: u64
+}
+
+priv fn BitReader.new() -> BitReader {
+    BitReader { at: 0u64, buf: 0u64, nb: 0u64 }
+}
+
+priv fn BitReader.refill(mut r: BitReader, src: [u8]) {
+    while r.nb <= 56u64 && r.at < src.len() {
+        r.buf = r.buf | (src[r.at].to_u64() << r.nb)
+        r.at += 1u64
+        r.nb += 8u64
+    }
+}
+
+priv fn BitReader.read_bits(mut r: BitReader, src: [u8], n: u64) -> u64 fails { InflateError } {
+    if n == 0u64 {
+        return 0u64
+    }
+    r.refill(src)
+    if r.nb < n {
+        fail .Truncated
+    }
+    let mask = (1u64 << n) - 1u64
+    let v = r.buf & mask
+    r.buf = r.buf >> n
+    r.nb -= n
+    v
+}
+
+priv fn BitReader.align_byte(mut r: BitReader) {
+    let drop = r.nb & 7u64
+    if drop > 0u64 {
+        r.buf = r.buf >> drop
+        r.nb -= drop
+    }
+}
+
+priv fn BitReader.read_aligned_byte(mut r: BitReader, src: [u8]) -> u8 fails { InflateError } {
+    if r.nb >= 8u64 {
+        let b = (r.buf & 0xFFu64).to_u8()
+        r.buf = r.buf >> 8u64
+        r.nb -= 8u64
+        return b
+    }
+    if r.at >= src.len() {
+        fail .Truncated
+    }
+    let b = src[r.at]
+    r.at += 1u64
+    b
+}
+
+priv fn BitReader.decode_huff(mut r: BitReader, src: [u8], tbl: HuffTable) -> u16 fails { InflateError } {
+    r.refill(src)
+    if r.nb == 0u64 {
+        fail .Truncated
+    }
+    let entry = tbl.fast[(r.buf & FAST_MASK)]
+    if entry != 0u32 {
+        let bits = (entry >> 16u32).to_u64()
+        if r.nb < bits {
+            fail .Truncated
+        }
+        r.buf = r.buf >> bits
+        r.nb -= bits
+        return (entry & 0xFFFFu32).to_u16()
+    }
+    // Canonical slow path for 10..15-bit codes
+    let code: u32 = 0u32
+    let first: u32 = 0u32
+    let index: u64 = 0u64
+    for len in 1..=tbl.max_bits {
+        let bit = r.read_bits(src, 1u64)?.to_u32()
+        code = (code << 1u32) | bit
+        let count = tbl.counts[len].to_u32()
+        if code >= first && (code - first) < count {
+            return tbl.symbols[index + (code - first).to_u64()]
+        }
+        index += count.to_u64()
+        first = (first + count) << 1u32
+    }
+    fail .InvalidHuffman
+}
+
+pub struct ZlibStream {
+    window: Vec<u8>
+    win_pos: u64
+    win_filled: u64
+    header_seen: bool
+    finished: bool
+    fixed_lit: HuffTable
+    fixed_dist: HuffTable
+}
+
+pub fn ZlibStream.new() -> ZlibStream {
+    let fixed_lit = build_fixed_litlen() ?? HuffTable.empty()
+    let fixed_dist = build_fixed_dist() ?? HuffTable.empty()
+    ZlibStream {
+        window: Vec.filled<u8>(WIN_SIZE, 0u8)
+        win_pos: 0u64
+        win_filled: 0u64
+        header_seen: false
+        finished: false
+        fixed_lit
+        fixed_dist
+    }
+}
+
+pub fn ZlibStream.reset(mut s: ZlibStream) {
+    s.win_pos = 0u64
+    s.win_filled = 0u64
+    s.header_seen = false
+    s.finished = false
+}
+
+priv fn ZlibStream.emit_byte(mut s: ZlibStream, b: u8, mut out: Vec<u8>) {
+    out.push(b)
+    s.window[s.win_pos] = b
+    s.win_pos = (s.win_pos + 1u64) & WIN_MASK
+    if s.win_filled < WIN_SIZE {
+        s.win_filled += 1u64
+    }
+}
+
+priv fn ZlibStream.copy_match(mut s: ZlibStream, dist: u64, length: u64, mut out: Vec<u8>) fails { InflateError } {
+    if dist == 0u64 || dist > s.win_filled {
+        fail .InvalidDistance
+    }
+    let src_pos = (s.win_pos + WIN_SIZE - dist) & WIN_MASK
+    let i: u64 = 0u64
+    while i < length {
+        let b = s.window[src_pos]
+        src_pos = (src_pos + 1u64) & WIN_MASK
+        out.push(b)
+        s.window[s.win_pos] = b
+        s.win_pos = (s.win_pos + 1u64) & WIN_MASK
+        if s.win_filled < WIN_SIZE {
+            s.win_filled += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn decode_block_symbols(
+    mut s: ZlibStream,
+    mut br: BitReader,
+    src: [u8],
+    lit: HuffTable,
+    dist_tbl: HuffTable,
+    max_out: u64,
+    start_len: u64,
+    mut out: Vec<u8>,
+) fails { InflateError } {
+    loop {
+        let sym = br.decode_huff(src, lit)?.to_u64()
+        if sym < 256u64 {
+            if out.len() - start_len >= max_out {
+                fail .OutputLimitExceeded
+            }
+            s.emit_byte(sym.to_u8(), mut out)
+        } else if sym == 256u64 {
+            break
+        } else if sym <= 285u64 {
+            let lidx = sym - 257u64
+            let extra_len = LEN_EXTRA[lidx].to_u64()
+            let length = LEN_BASE[lidx].to_u64() + br.read_bits(src, extra_len)?
+            let dsym = br.decode_huff(src, dist_tbl)?.to_u64()
+            if dsym >= 30u64 {
+                fail .InvalidDistance
+            }
+            let extra_dist = DIST_EXTRA[dsym].to_u64()
+            let dist = DIST_BASE[dsym].to_u64() + br.read_bits(src, extra_dist)?
+            if out.len() - start_len + length > max_out {
+                fail .OutputLimitExceeded
+            }
+            s.copy_match(dist, length, mut out)?
+        } else {
+            fail .InvalidHuffman
+        }
+    }
+}
+
+// Decompresses a Zlib chunk into `out` (appending to `out`).
+// Supports both full Zlib streams (with BFINAL=1 + 4-byte Adler-32 trailer) and
+// RFB Z_SYNC_FLUSH chunks (BFINAL=0 followed by trailing empty stored block 00 00 FF FF),
+// preserving the 32 KiB LZ77 sliding window across calls.
+pub fn ZlibStream.decompress_into(
+    mut s: ZlibStream,
+    src: [u8],
+    max_out: u64,
+    mut out: Vec<u8>,
+) -> u64 fails { InflateError } {
+    if src.len() == 0u64 {
+        return 0u64
+    }
+    let start_len = out.len()
+    let br = BitReader.new()
+
+    if !s.header_seen {
+        if src.len() < 2u64 {
+            fail .MalformedHeader
+        }
+        let cmf = src[0].to_u64()
+        let flg = src[1].to_u64()
+        if (cmf & 0x0Fu64) != 8u64 {
+            fail .MalformedHeader
+        }
+        if ((cmf * 256u64 + flg) % 31u64) != 0u64 {
+            fail .MalformedHeader
+        }
+        if (flg & 0x20u64) != 0u64 {
+            fail .UnsupportedDict
+        }
+        br.at = 2u64
+        s.header_seen = true
+    }
+
+    loop {
+        if br.at >= src.len() && br.nb == 0u64 {
+            break
+        }
+        let bfinal = br.read_bits(src, 1u64)?
+        let btype = br.read_bits(src, 2u64)?
+
+        if btype == 0u64 {
+            // Stored block
+            br.align_byte()
+            let b0 = br.read_aligned_byte(src)?.to_u64()
+            let b1 = br.read_aligned_byte(src)?.to_u64()
+            let b2 = br.read_aligned_byte(src)?.to_u64()
+            let b3 = br.read_aligned_byte(src)?.to_u64()
+            let len = b0 | (b1 << 8u64)
+            let nlen = b2 | (b3 << 8u64)
+            if ((len ^ nlen) & 0xFFFFu64) != 0xFFFFu64 {
+                fail .StoredLenMismatch
+            }
+            if out.len() - start_len + len > max_out {
+                fail .OutputLimitExceeded
+            }
+            for _ in 0..len {
+                let b = br.read_aligned_byte(src)?
+                s.emit_byte(b, mut out)
+            }
+            // Z_SYNC_FLUSH ends a chunk with a 0-length non-final stored block (00 00 FF FF)
+            if bfinal == 0u64 && len == 0u64 && br.at >= src.len() && br.nb == 0u64 {
+                break
+            }
+        } else if btype == 1u64 {
+            // Fixed Huffman
+            decode_block_symbols(mut s, mut br, src, s.fixed_lit, s.fixed_dist, max_out, start_len, mut out)?
+        } else if btype == 2u64 {
+            // Dynamic Huffman
+            let hlit = br.read_bits(src, 5u64)? + 257u64
+            let hdist = br.read_bits(src, 5u64)? + 1u64
+            let hclen = br.read_bits(src, 4u64)? + 4u64
+            if hlit > 286u64 || hdist > 30u64 {
+                fail .InvalidHuffman
+            }
+            let cl_lens = Vec.filled<u8>(19u64, 0u8)
+            for i in 0..hclen {
+                cl_lens[CL_ORDER[i].to_u64()] = br.read_bits(src, 3u64)?.to_u8()
+            }
+            let cl_tbl = build_huff(cl_lens, 19u64)?
+            let total = hlit + hdist
+            let all_lens = Vec.filled<u8>(total, 0u8)
+            let idx: u64 = 0u64
+            while idx < total {
+                let sym = br.decode_huff(src, cl_tbl)?.to_u64()
+                if sym < 16u64 {
+                    all_lens[idx] = sym.to_u8()
+                    idx += 1u64
+                } else if sym == 16u64 {
+                    if idx == 0u64 {
+                        fail .InvalidHuffman
+                    }
+                    let prev = all_lens[idx - 1u64]
+                    let rep = br.read_bits(src, 2u64)? + 3u64
+                    if idx + rep > total {
+                        fail .InvalidHuffman
+                    }
+                    for _ in 0..rep {
+                        all_lens[idx] = prev
+                        idx += 1u64
+                    }
+                } else if sym == 17u64 {
+                    let rep = br.read_bits(src, 3u64)? + 3u64
+                    if idx + rep > total {
+                        fail .InvalidHuffman
+                    }
+                    for _ in 0..rep {
+                        all_lens[idx] = 0u8
+                        idx += 1u64
+                    }
+                } else if sym == 18u64 {
+                    let rep = br.read_bits(src, 7u64)? + 11u64
+                    if idx + rep > total {
+                        fail .InvalidHuffman
+                    }
+                    for _ in 0..rep {
+                        all_lens[idx] = 0u8
+                        idx += 1u64
+                    }
+                } else {
+                    fail .InvalidHuffman
+                }
+            }
+            let lit_tbl = build_huff(all_lens[0..hlit], hlit)?
+            let dist_tbl = build_huff(all_lens[hlit..total], hdist)?
+            decode_block_symbols(mut s, mut br, src, lit_tbl, dist_tbl, max_out, start_len, mut out)?
+        } else {
+            fail .InvalidBlockType
+        }
+
+        if bfinal == 1u64 {
+            s.finished = true
+            // Skip remaining bits + optional 4-byte Adler-32 trailer
+            break
+        }
+    }
+
+    out.len() - start_len
+}

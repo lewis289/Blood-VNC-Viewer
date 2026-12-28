@@ -1,0 +1,214 @@
+namespace blood_vnc.ssh_tunnel
+
+// OpenSSH Tunnel Manager for Blood VNC Viewer.
+//
+// EXPLICIT CRYPTOGRAPHY CALLOUT:
+// Blood (pre-alpha 0.x) does NOT support audited production cryptography or SSH/TLS.
+// Rather than implementing unverified SSH encryption in Blood, Blood VNC Viewer
+// delegates SSH port-forwarding (-L) to the platform's native OpenSSH client
+// (`ssh.exe` on Windows 10/11, `ssh` on macOS/Linux).
+
+pub const CRYPTO_BANNER_TITLE: str = "Cryptography Notice: Blood Has No Production Crypto Support"
+
+pub const CRYPTO_BANNER_SHORT: str =
+    "Blood does not support audited cryptography — SSH tunneling is delegated to your system OpenSSH (ssh / ssh.exe)."
+
+pub const CRYPTO_BANNER_DETAIL: str =
+    "Blood (pre-alpha) does not ship audited production cryptography or native SSH/TLS. To keep connections secure, Blood VNC Viewer spawns your OS OpenSSH binary (`ssh.exe` on Windows, `ssh` on macOS) for encrypted `-L` port forwarding. Legacy VNC Password Auth (RFB Type 2 DES) is supported for server compatibility only and should always be wrapped inside an SSH tunnel over untrusted networks."
+
+pub struct SshConfig {
+    pub ssh_host: str
+    pub ssh_port: u16
+    pub ssh_user: str
+    pub ssh_key_path: str
+    pub remote_vnc_host: str
+    pub remote_vnc_port: u16
+}
+
+pub enum SshError {
+    NoFreePort { msg: str }
+    SpawnFailed { msg: str }
+    TunnelFailed { msg: str }
+    Timeout { msg: str }
+}
+
+pub fn SshError.describe(e: SshError) -> str {
+    match e {
+        .NoFreePort { msg } => "SSH tunnel port allocation failed: $msg"
+        .SpawnFailed { msg } => "Failed to launch system OpenSSH: $msg"
+        .TunnelFailed { msg } => "OpenSSH tunnel exited: $msg"
+        .Timeout { msg } => "OpenSSH tunnel timed out: $msg"
+    }
+}
+
+pub fn ssh_binary_name() -> str {
+    match std.path.host_flavor() {
+        .Windows => "ssh.exe"
+        .Posix => "ssh"
+    }
+}
+
+// Builds a human-readable OpenSSH command preview for the UI / troubleshooting.
+pub fn preview_command(cfg: SshConfig, local_port: u16) -> str {
+    let bin = ssh_binary_name()
+    let target = if cfg.ssh_user.is_empty() {
+        cfg.ssh_host.clone()
+    } else {
+        "${cfg.ssh_user}@${cfg.ssh_host}"
+    }
+    let key_part = if cfg.ssh_key_path.is_empty() {
+        ""
+    } else {
+        " -i \"${cfg.ssh_key_path}\""
+    }
+    let port_part = if cfg.ssh_port == 22u16 || cfg.ssh_port == 0u16 {
+        ""
+    } else {
+        " -p ${cfg.ssh_port}"
+    }
+    let rhost = if cfg.remote_vnc_host.is_empty() { "127.0.0.1" } else { cfg.remote_vnc_host }
+    "$bin -N -T -o ExitOnForwardFailure=yes$port_part$key_part -L 127.0.0.1:${local_port}:${rhost}:${cfg.remote_vnc_port} $target"
+}
+
+// Reserves an ephemeral free TCP port on 127.0.0.1 by binding port 0 and releasing it.
+pub fn pick_free_local_port() -> u16 needs { std.sys.Net } fails { SshError } {
+    let loopback = std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])
+    let addr = std.sys.SocketAddr.v4(loopback, 0u16)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SshError.NoFreePort { msg: kind.message() }
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            fail SshError.NoFreePort { msg: kind.message() }
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    port
+}
+
+priv fn probe_local_port(port: u16) -> bool needs { std.sys.Net } {
+    let loopback = std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])
+    let addr = std.sys.SocketAddr.v4(loopback, port)
+    let ts = std.os.Timespec { sec: 0i64, nsec: 120_000_000i64 }
+    let res: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(addr, .Some(ts))?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move res {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .None => false
+    }
+}
+
+pub struct SshTunnel {
+    pub child: std.sys.IoChild
+    pub local_port: u16
+    pub command_preview: str
+}
+
+// Spawns system OpenSSH (-L 127.0.0.1:<local_port>:<remote_host>:<remote_port>)
+// and waits until the forwarded localhost port accepts TCP connections.
+pub fn SshTunnel.start(cfg: SshConfig, timeout_ms: u64) -> SshTunnel needs { std.sys.Net, std.sys.Process, std.sys.Clock } fails { SshError } {
+    let local_port = pick_free_local_port()?
+    let bin = ssh_binary_name()
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "-N")
+    std.sys.arg(mut cmd, "-T")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "ExitOnForwardFailure=yes")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "BatchMode=yes")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "ServerAliveInterval=30")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "ConnectTimeout=10")
+
+    let ssh_port = if cfg.ssh_port == 0u16 { 22u16 } else { cfg.ssh_port }
+    if ssh_port != 22u16 {
+        std.sys.arg(mut cmd, "-p")
+        std.sys.arg(mut cmd, "$ssh_port")
+    }
+    if !cfg.ssh_key_path.is_empty() {
+        std.sys.arg(mut cmd, "-i")
+        std.sys.arg(mut cmd, cfg.ssh_key_path)
+    }
+
+    let rhost = if cfg.remote_vnc_host.is_empty() { "127.0.0.1" } else { cfg.remote_vnc_host }
+    std.sys.arg(mut cmd, "-L")
+    std.sys.arg(mut cmd, "127.0.0.1:${local_port}:${rhost}:${cfg.remote_vnc_port}")
+
+    let target = if cfg.ssh_user.is_empty() {
+        cfg.ssh_host.clone()
+    } else {
+        "${cfg.ssh_user}@${cfg.ssh_host}"
+    }
+    std.sys.arg(mut cmd, target)
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SshError.SpawnFailed {
+            msg: "Could not execute '$bin' (${kind.message()}). Ensure OpenSSH is installed and on PATH."
+        }
+    }
+
+    let preview = preview_command(cfg, local_port)
+    let err_buf = std.bytes.Bytes.new()
+    let waited: u64 = 0u64
+    let step_ms: u64 = 80u64
+
+    while waited < timeout_ms {
+        // Check if ssh already exited with an error
+        let exited = child.try_wait() ?? .None
+        if exited is .Some(st) {
+            let _ = child.read_stderr_within(mut err_buf, 100_000_000u64) ?? 0u64
+            let detail = std.text.from_utf8_lossy(err_buf.view_of()).trim()
+            child.abort()
+            let msg = if detail.is_empty() {
+                "ssh exited early (check SSH key / BatchMode / host key trust in known_hosts)"
+            } else {
+                detail
+            }
+            fail SshError.TunnelFailed { msg }
+        }
+
+        if probe_local_port(local_port) {
+            return SshTunnel { child, local_port, command_preview: preview }
+        }
+
+        std.sys.Clock.sleep(std.time.millis(step_ms.to_i64()))
+        waited += step_ms
+    }
+
+    let _ = child.read_stderr_within(mut err_buf, 100_000_000u64) ?? 0u64
+    let detail = std.text.from_utf8_lossy(err_buf.view_of()).trim()
+    child.abort()
+    let msg = if detail.is_empty() {
+        "Timed out waiting for ssh -L port $local_port after ${timeout_ms}ms (note: BatchMode requires key auth or ssh-agent; interactive passwords are not prompted)"
+    } else {
+        detail
+    }
+    fail SshError.Timeout { msg }
+}
+
+pub fn SshTunnel.stop(move t: SshTunnel) needs { std.sys.Process } {
+    t.child.abort()
+}

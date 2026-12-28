@@ -1,0 +1,282 @@
+namespace blood_vnc.tests
+
+// Comprehensive unit & end-to-end loopback RFB 3.8 tests for Blood VNC Viewer.
+
+test "des fips-46 test vector" {
+    // Standard FIPS-46 DES vector:
+    // Key:       13 34 57 79 9B BC DF F1
+    // Plaintext: 01 23 45 67 89 AB CD EF
+    // Ciphertext:85 E8 13 54 0F 0A B4 05
+    let ct = blood_vnc.des_vnc.des_encrypt_block(0x0123_4567_89AB_CDEFu64, 0x1334_5779_9BBC_DFF1u64)
+    assert ct == 0x85E8_1354_0F0A_B405u64
+}
+
+test "vnc auth challenge response deterministic" {
+    let chal: [u8; 16] = [
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+        0x90u8, 0xA0u8, 0xB0u8, 0xC0u8, 0xD0u8, 0xE0u8, 0xF0u8, 0x01u8
+    ]
+    let r1 = blood_vnc.des_vnc.vnc_auth_response("secret", chal)
+    let r2 = blood_vnc.des_vnc.vnc_auth_response("secret", chal)
+    let r3 = blood_vnc.des_vnc.vnc_auth_response("other!", chal)
+    let same = true
+    let diff = false
+    for i in 0..16u64 {
+        if r1[i] != r2[i] { same = false }
+        if r1[i] != r3[i] { diff = true }
+    }
+    assert same
+    assert diff
+}
+
+test "zlib stream decompresses std deflate_zlib" {
+    let payload = std.bytes.Bytes.new()
+    for _ in 0..50u64 {
+        payload.push_str("Blood VNC compressed framebuffer row 1234567890! ")
+    }
+    let raw = payload.into_vec()
+    let comp = std.compress.deflate.deflate_zlib(raw)
+
+    let stream = blood_vnc.zlib_stream.ZlibStream.new()
+    let out: Vec<u8> = []
+    let n = stream.decompress_into(comp, 1_000_000u64, mut out)?
+    assert n == raw.len()
+    for i in 0..raw.len() {
+        assert out[i] == raw[i]
+    }
+}
+
+test "zlib stream preserves 32k sliding window across Z_SYNC_FLUSH chunks" {
+    // Chunk 1: Zlib header (78 9C) + stored non-final block of "ABCD" + Z_SYNC_FLUSH empty stored block
+    // 78 9C | 00 04 00 FB FF 'A' 'B' 'C' 'D' | 00 00 00 FF FF
+    let chunk1: [u8; 16] = [
+        0x78u8, 0x9Cu8,
+        0x00u8, 0x04u8, 0x00u8, 0xFBu8, 0xFFu8, 65u8, 66u8, 67u8, 68u8,
+        0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8
+    ]
+    // Chunk 2: Fixed Huffman non-final block emitting a match of length 4 at distance 4
+    // (copying "ABCD" from Chunk 1's sliding window!), EOB (256), then Z_SYNC_FLUSH!
+    // RFC 1951 packs Huffman codes MSB-first into the LSB-first bitstream:
+    // bit 0: BFINAL=0, bits 1..2: BTYPE=01 -> bits 0..2 = 0,1,0
+    // bits 3..9: sym 258 (len 4), 7-bit code 0000010 -> bit8=1
+    // bits 10..14: dist 3 (distance 4), 5-bit code 00011 -> bit13=1, bit14=1
+    // bits 15..21: sym 256 (EOB), 7-bit code 0000000
+    // bits 22..24: next stored block BFINAL=0, BTYPE=00; bits 25..31: byte-align pad 0
+    // bytes 0..3: 0x02, 0x61, 0x00, 0x00; followed by LEN=00 00, NLEN=FF FF
+    let chunk2: [u8; 8] = [
+        0x02u8, 0x61u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8
+    ]
+
+    let stream = blood_vnc.zlib_stream.ZlibStream.new()
+    let out1: Vec<u8> = []
+    let n1 = stream.decompress_into(chunk1, 1024u64, mut out1)?
+    assert n1 == 4u64
+    assert out1[0] == 65u8 && out1[3] == 68u8
+
+    let out2: Vec<u8> = []
+    let n2 = stream.decompress_into(chunk2, 1024u64, mut out2)?
+    assert n2 == 4u64
+    assert out2[0] == 65u8 && out2[1] == 66u8 && out2[2] == 67u8 && out2[3] == 68u8
+}
+
+test "zrle solid, packed palette, and plain rle decode" {
+    let fb = blood_vnc.rfb.Framebuffer.new(8u32, 4u32)
+    // Subencoding 1: Solid tile (R=10, G=20, B=30)
+    let solid: [u8; 4] = [1u8, 10u8, 20u8, 30u8]
+    blood_vnc.rfb.decode_zrle_buffer(mut fb, 0u32, 0u32, 8u32, 4u32, solid)?
+    assert fb.pixels[0] == 10u8 && fb.pixels[1] == 20u8 && fb.pixels[2] == 30u8 && fb.pixels[3] == 255u8
+
+    // Subencoding 128: Plain RLE on 4x1 rect -> 2 red pixels, 2 blue pixels
+    // [128, 255,0,0, 1 (run=2), 0,0,255, 1 (run=2)]
+    let rle: [u8; 9] = [128u8, 255u8, 0u8, 0u8, 1u8, 0u8, 0u8, 255u8, 1u8]
+    blood_vnc.rfb.decode_zrle_buffer(mut fb, 0u32, 0u32, 4u32, 1u32, rle)?
+    assert fb.pixels[0] == 255u8 && fb.pixels[2] == 0u8
+    assert fb.pixels[4] == 255u8 && fb.pixels[6] == 0u8
+    assert fb.pixels[8] == 0u8 && fb.pixels[10] == 255u8
+    assert fb.pixels[12] == 0u8 && fb.pixels[14] == 255u8
+}
+
+test "framebuffer overlapping copyrect" {
+    let fb = blood_vnc.rfb.Framebuffer.new(6u32, 2u32)
+    fb.set_pixel(0u32, 0u32, 11u8, 22u8, 33u8)
+    fb.set_pixel(1u32, 0u32, 44u8, 55u8, 66u8)
+    fb.copy_rect(0u32, 0u32, 1u32, 0u32, 2u32, 1u32)
+    assert fb.pixels[4] == 11u8 && fb.pixels[5] == 22u8 && fb.pixels[6] == 33u8
+    assert fb.pixels[8] == 44u8 && fb.pixels[9] == 55u8 && fb.pixels[10] == 66u8
+}
+
+test "portable storage save load and snapshot png roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood_vnc_test_")?
+        defer tmp.close()?
+
+        let store = blood_vnc.storage.PortableStore.open(tmp.path())
+        let data = blood_vnc.storage.StoreFile {}
+        let prof = blood_vnc.storage.ConnectionProfile.empty("conn_1")
+        prof.name = "Workstation"
+        prof.host = "10.0.0.5"
+        prof.ssh_enabled = true
+        prof.ssh_user = "alice"
+        prof.compression = "High"
+        data.connections.push(prof)
+        data.next_id = 2u64
+        store.save(data)?
+
+        let reloaded = store.load()
+        assert reloaded.connections.len() == 1u64
+        assert reloaded.connections[0].name == "Workstation"
+        assert reloaded.connections[0].ssh_enabled
+        assert reloaded.connections[0].ssh_user == "alice"
+        assert reloaded.connections[0].compression == "High"
+
+        // Save and reload snapshot PNG
+        let fb = blood_vnc.rfb.Framebuffer.new(64u32, 32u32)
+        fb.fill_rect(0u32, 0u32, 64u32, 32u32, 200u8, 40u8, 60u8)
+        let saved = store.save_snapshot("conn_1", fb.w, fb.h, fb.pixels)
+        assert saved.is_some()
+
+        let loaded_img = store.load_snapshot("conn_1")
+        assert loaded_img.is_some()
+        if loaded_img is .Some(img) {
+            assert img.w > 0u32 && img.h > 0u32
+            assert img.pixels[0] == 200u8
+            assert img.pixels[1] == 40u8
+            assert img.pixels[2] == 60u8
+        }
+    }
+}
+
+test "ssh preview and crypto callout present" {
+    let preview = blood_vnc.ssh_tunnel.preview_command(
+        blood_vnc.ssh_tunnel.SshConfig {
+            ssh_host: "bastion.example.com"
+            ssh_port: 2222u16
+            ssh_user: "beau"
+            ssh_key_path: ""
+            remote_vnc_host: "127.0.0.1"
+            remote_vnc_port: 5900u16
+        },
+        59123u16,
+    )
+    assert preview.contains("-L 127.0.0.1:59123:127.0.0.1:5900")
+    assert preview.contains("-p 2222")
+    assert preview.contains("beau@bastion.example.com")
+    assert blood_vnc.ssh_tunnel.CRYPTO_BANNER_DETAIL.contains("cryptography")
+}
+
+test "end-to-end loopback rfb 3.8 with vnc auth and compressed zrle + tight fill" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let loopback = std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(loopback, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                let srv_ok = try {
+                    let peer = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move peer)
+
+                    let nb = blood_vnc.rfb.NetBuf.new()
+                    // 1. Send RFB 3.8 banner
+                    std.sys.Net.send(peer, std.bytes.of_str("RFB 003.008\n"))?
+                    let _cver = nb.read_exact(peer, 12u64)?
+                    // 2. Offer security type 2 (VNC Auth)
+                    let sec_list: [u8; 2] = [1u8, 2u8]
+                    std.sys.Net.send(peer, sec_list)?
+                    let chosen = nb.read_u8(peer)?
+                    assert chosen == 2u8
+                    // Send 16-byte challenge & verify client's DES response
+                    let chal: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+                    std.sys.Net.send(peer, chal)?
+                    let resp = nb.read_exact(peer, 16u64)?
+                    let expected = blood_vnc.des_vnc.vnc_auth_response("testpass", chal)
+                    for i in 0..16u64 {
+                        assert resp[i] == expected[i]
+                    }
+                    let ok_res: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+                    std.sys.Net.send(peer, ok_res)?
+
+                    // 3. Read ClientInit, send ServerInit (16x8, desktop "MockVNC")
+                    let _shared = nb.read_u8(peer)?
+                    let si = std.bytes.Bytes.new()
+                    si.push_u16_be(16u16)
+                    si.push_u16_be(8u16)
+                    // 16-byte server PF
+                    for _ in 0..16u64 { si.push_byte(0u8) }
+                    si.push_u32_be(7u32)
+                    si.push_str("MockVNC")
+                    std.sys.Net.send(peer, si.view_of())?
+
+                    // 4. Read SetPixelFormat (20B), SetEncodings (4 + 4*N), FBUpdateReq (10B)
+                    let _spf = nb.read_exact(peer, 20u64)?
+                    let _se_hdr = nb.read_exact(peer, 2u64)?
+                    let n_enc = nb.read_u16_be(peer)?.to_u64()
+                    let _encs = nb.read_exact(peer, n_enc * 4u64)?
+                    let _fbur = nb.read_exact(peer, 10u64)?
+
+                    // 5. Send FramebufferUpdate with 2 compressed rects:
+                    //    Rect 1: Tight Fill (0,0, 16x8) -> RGB (12, 34, 56)
+                    //    Rect 2: ZRLE Solid (4,2, 4x4) -> RGB (240, 100, 20)
+                    let zrle_raw: [u8; 4] = [1u8, 240u8, 100u8, 20u8]
+                    let zrle_comp = std.compress.deflate.deflate_zlib(zrle_raw)
+
+                    let msg = std.bytes.Bytes.new()
+                    msg.push_byte(0u8) // FramebufferUpdate
+                    msg.push_byte(0u8)
+                    msg.push_u16_be(2u16)
+                    // Rect 1: Tight Fill
+                    msg.push_u16_be(0u16)
+                    msg.push_u16_be(0u16)
+                    msg.push_u16_be(16u16)
+                    msg.push_u16_be(8u16)
+                    msg.push_u32_be(7u32) // ENC_TIGHT
+                    msg.push_byte(0x80u8) // FillCompression
+                    msg.push_byte(12u8)
+                    msg.push_byte(34u8)
+                    msg.push_byte(56u8)
+                    // Rect 2: ZRLE Solid
+                    msg.push_u16_be(4u16)
+                    msg.push_u16_be(2u16)
+                    msg.push_u16_be(4u16)
+                    msg.push_u16_be(4u16)
+                    msg.push_u32_be(16u32) // ENC_ZRLE
+                    msg.push_u32_be(zrle_comp.len().to_u32())
+                    msg.push_bytes(zrle_comp)
+                    std.sys.Net.send(peer, msg.view_of())?
+
+                    // Drain client's next incremental request cleanly
+                    let _ = nb.read_exact(peer, 10u64) ?? []
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                    blood_vnc.rfb.RfbError.Closed
+                    | blood_vnc.rfb.RfbError.Io { .. }
+                    | blood_vnc.rfb.RfbError.Dns { .. }
+                    | blood_vnc.rfb.RfbError.Protocol { .. }
+                    | blood_vnc.rfb.RfbError.AuthFailed { .. }
+                    | blood_vnc.rfb.RfbError.UnsupportedSecurity { .. }
+                    | blood_vnc.rfb.RfbError.Decode { .. } => false
+                }
+                assert srv_ok
+            }
+            defer std.tasks.Task.join_ok(move srv)
+
+            let client = blood_vnc.rfb.RfbClient.connect("127.0.0.1", port, "testpass", .Balanced, 6u8, 5i64)?
+            defer client.close()
+            assert client.desktop_name == "MockVNC"
+            assert client.fb.w == 16u32 && client.fb.h == 8u32
+            let updated = client.read_server_message()?
+            assert updated
+            // Check Tight Fill background pixel at (0,0)
+            assert client.fb.pixels[0] == 12u8
+            assert client.fb.pixels[1] == 34u8
+            assert client.fb.pixels[2] == 56u8
+            // Check ZRLE Solid overlay pixel at (4,2)
+            let off = (2u64 * 16u64 + 4u64) * 4u64
+            assert client.fb.pixels[off] == 240u8
+            assert client.fb.pixels[off + 1u64] == 100u8
+            assert client.fb.pixels[off + 2u64] == 20u8
+        }
+    }
+}
