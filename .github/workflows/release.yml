@@ -15,13 +15,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Configure MSVC, Windows SDK, and LLVM/Clang
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [Environment]::GetEnvironmentVariable($v)
+            if ($val) { "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+
+          $llvmCandidates = @(
+            "C:\Program Files\LLVM\bin",
+            (Join-Path $vsPath "VC\Tools\Llvm\x64\bin")
+          )
+          $llvmBin = $null
+          foreach ($dir in $llvmCandidates) {
+            if ((Test-Path (Join-Path $dir "clang.exe")) -and (Test-Path (Join-Path $dir "lld-link.exe"))) {
+              $llvmBin = $dir
+              break
+            }
+          }
+          if (-not $llvmBin) { throw "Could not locate clang.exe and lld-link.exe" }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $llvmBin "clang.exe") --version
+          & (Join-Path $llvmBin "lld-link.exe") --version
+
       - name: Install Blood toolchain (Windows x86-64)
         shell: pwsh
         run: |
           $url = "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1"
           Invoke-WebRequest -Uri $url -OutFile install.ps1
           powershell -ExecutionPolicy Bypass -File install.ps1 -Version $env:BLOOD_VERSION
-          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Build & Package Portable Windows Binary
         shell: pwsh

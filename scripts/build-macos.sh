@@ -7,6 +7,9 @@ export PATH="$HOME/.blood/bin:$PATH"
 echo "==> Checking Blood toolchain..."
 blood --version
 
+echo "==> Fetching locked Blood packages..."
+blood pkg fetch
+
 echo "==> Running tests..."
 blood test
 
