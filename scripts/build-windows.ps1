@@ -19,6 +19,49 @@ function Invoke-Blood {
     }
 }
 
+# Switch PE Optional Header Subsystem from CUI (3 = Console) to GUI (2 = Windows GUI)
+# so launching blood-vnc.exe never opens a Command Prompt / terminal window.
+function Set-PeGuiSubsystem {
+    param([string]$Path)
+    $editbin = Get-Command editbin.exe -ErrorAction SilentlyContinue
+    if ($editbin) {
+        & $editbin.Source /NOLOGO /SUBSYSTEM:WINDOWS $Path
+        if ($LASTEXITCODE -ne 0) {
+            throw "editbin /SUBSYSTEM:WINDOWS failed with exit code $LASTEXITCODE"
+        }
+    } else {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+        if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+            throw "Invalid PE header in $Path"
+        }
+        $optOffset = $peOffset + 24
+        $magic = [BitConverter]::ToUInt16($bytes, $optOffset)
+        if ($magic -ne 0x10B -and $magic -ne 0x20B) {
+            throw "Unexpected PE Optional Header magic: 0x$($magic.ToString('X'))"
+        }
+        # Subsystem field is at OptionalHeader + 68 for both PE32 and PE32+
+        $subOffset = $optOffset + 68
+        $bytes[$subOffset] = 2
+        $bytes[$subOffset + 1] = 0
+        # Clear optional PE checksum at OptionalHeader + 64 so unsigned binary header stays valid
+        $bytes[$optOffset + 64] = 0
+        $bytes[$optOffset + 65] = 0
+        $bytes[$optOffset + 66] = 0
+        $bytes[$optOffset + 67] = 0
+        [System.IO.File]::WriteAllBytes($Path, $bytes)
+    }
+
+    # Verify Subsystem == 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI)
+    $verify = [System.IO.File]::ReadAllBytes($Path)
+    $peOff = [BitConverter]::ToInt32($verify, 0x3C)
+    $sub = [BitConverter]::ToUInt16($verify, $peOff + 24 + 68)
+    if ($sub -ne 2) {
+        throw "Expected PE Subsystem 2 (Windows GUI), got $sub"
+    }
+    Write-Host "    Verified PE Subsystem = $sub (IMAGE_SUBSYSTEM_WINDOWS_GUI, no console window)"
+}
+
 Write-Host "==> Checking Blood toolchain..."
 Invoke-Blood @("--version")
 
@@ -34,6 +77,9 @@ New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "blood_vnc_data\sna
 
 $ExePath = Join-Path $OutDir "blood-vnc.exe"
 Invoke-Blood @("build", "--release", "-o", $ExePath)
+
+Write-Host "==> Switching PE subsystem to Windows GUI (no Command Prompt popup)..."
+Set-PeGuiSubsystem -Path $ExePath
 
 Copy-Item -Force "README.md" (Join-Path $OutDir "README.md")
 Copy-Item -Force "assets\app-icon-64.png" (Join-Path $OutDir "app-icon-64.png")

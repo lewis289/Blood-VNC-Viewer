@@ -280,3 +280,98 @@ test "end-to-end loopback rfb 3.8 with vnc auth and compressed zrle + tight fill
         }
     }
 }
+
+test "viewer viewport routes pointer clicks, accurate coordinates, focus, and keyboard events" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = blood_vnc.AppState {
+        screen: .Viewer
+        active_connected: true
+        active_title: "TestHost"
+        fb_w: 1000u32
+        fb_h: 500u32
+        live_tex: ui.ImageId { raw: 1u32 }
+        win_w: 1220.0
+        win_h: 820.0
+    }
+    let w = ui.Scene.open<blood_vnc.Msg>(256u64, 1220.0, 820.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, text, |st, mut v| blood_vnc.draw(ui.app.Main {}, st, mut v))
+
+    let surf_id = blood_vnc.vnc_surface_id()
+    let rect_opt = w.rect_of(surf_id)
+    assert rect_opt.is_some()
+    let .Some(r) = rect_opt else { return }
+    assert r.w > 100.0 && r.h > 50.0
+
+    // 1. Move to center of vnc_surface -> should map to (500, 250) on 1000x500 framebuffer!
+    w.input_with(
+        mut s,
+        .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 },
+        |st, mut v| blood_vnc.draw(ui.app.Main {}, st, mut v),
+        |mut st, move m, move c| { blood_vnc.on_msg(mut st, move m, mut c); c },
+    )
+    assert s.out_vnc.len() == 1u64
+    let move_ok = match s.out_vnc[0] {
+        .Pointer { mask, x, y } => mask == 0u8 && x >= 498u16 && x <= 502u16 && y >= 248u16 && y <= 252u16
+        _ => false
+    }
+    assert move_ok
+
+    // 2. Left click (Down + Up) at (25%, 75%) -> should focus viewport and send mask=1 then mask=0 at (250, 375)
+    s.out_vnc.clear()
+    let cx = r.x + r.w * 0.25
+    let cy = r.y + r.h * 0.75
+    w.input_with(
+        mut s,
+        .Down { x: cx, y: cy },
+        |st, mut v| blood_vnc.draw(ui.app.Main {}, st, mut v),
+        |mut st, move m, move c| { blood_vnc.on_msg(mut st, move m, mut c); c },
+    )
+    w.input_with(
+        mut s,
+        .Up { x: cx, y: cy },
+        |st, mut v| blood_vnc.draw(ui.app.Main {}, st, mut v),
+        |mut st, move m, move c| { blood_vnc.on_msg(mut st, move m, mut c); c },
+    )
+    assert s.viewport_focused
+    assert s.out_vnc.len() == 2u64
+    let down_ok = match s.out_vnc[0] {
+        .Pointer { mask, x, y } => mask == 1u8 && x >= 248u16 && x <= 252u16 && y >= 373u16 && y <= 377u16
+        _ => false
+    }
+    let up_ok = match s.out_vnc[1] {
+        .Pointer { mask, x, y } => mask == 0u8 && x >= 248u16 && x <= 252u16 && y >= 373u16 && y <= 377u16
+        _ => false
+    }
+    assert down_ok && up_ok
+
+    // 3. Key press (Enter) + text input ("A") while focused -> should emit RFB KeyEvents!
+    s.out_vnc.clear()
+    w.input_with(
+        mut s,
+        .Key { key: .Enter, mods: ui.Mods {} },
+        |st, mut v| blood_vnc.draw(ui.app.Main {}, st, mut v),
+        |mut st, move m, move c| { blood_vnc.on_msg(mut st, move m, mut c); c },
+    )
+    w.input_with(
+        mut s,
+        .Commit { text: "A", composed: false },
+        |st, mut v| blood_vnc.draw(ui.app.Main {}, st, mut v),
+        |mut st, move m, move c| { blood_vnc.on_msg(mut st, move m, mut c); c },
+    )
+    assert s.out_vnc.len() == 3u64
+    let enter_ok = match s.out_vnc[0] {
+        .Key { down, keysym } => down && keysym == blood_vnc.keysym.KEY_RETURN
+        _ => false
+    }
+    let a_down_ok = match s.out_vnc[1] {
+        .Key { down, keysym } => down && keysym == 65u32
+        _ => false
+    }
+    let a_up_ok = match s.out_vnc[2] {
+        .Key { down, keysym } => !down && keysym == 65u32
+        _ => false
+    }
+    assert enter_ok && a_down_ok && a_up_ok
+}

@@ -192,17 +192,15 @@ priv fn run_connected_session(
                             // Ignore nested connect until disconnected
                         }
                         .Pointer { mask, x, y } => {
-                            if !profile.view_only {
-                                let _ = try { client.send_pointer_event(mask, x, y)? } catch {
-                                    e => {
-                                        disconnect_reason = e.describe()
-                                        should_stop = true
-                                    }
+                            let _ = try { client.send_pointer_event(mask, x, y)? } catch {
+                                e => {
+                                    disconnect_reason = e.describe()
+                                    should_stop = true
                                 }
                             }
                         }
                         .Key { down, keysym } => {
-                            if !profile.view_only && keysym != 0u32 {
+                            if keysym != 0u32 {
                                 let _ = try { client.send_key_event(down, keysym)? } catch {
                                     e => {
                                         disconnect_reason = e.describe()
@@ -212,14 +210,12 @@ priv fn run_connected_session(
                             }
                         }
                         .CutText { text } => {
-                            if !profile.view_only {
-                                try {
-                                    client.send_cut_text(text)?
-                                } catch {
-                                    e => {
-                                        disconnect_reason = e.describe()
-                                        should_stop = true
-                                    }
+                            try {
+                                client.send_cut_text(text)?
+                            } catch {
+                                e => {
+                                    disconnect_reason = e.describe()
+                                    should_stop = true
                                 }
                             }
                         }

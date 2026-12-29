@@ -1,6 +1,6 @@
 Package {
     name: "blood_vnc"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "blood_vnc.main"
     windows: Windows {
         icon: "assets/app-icon.ico"

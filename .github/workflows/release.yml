@@ -2,7 +2,6 @@ name: Build Portable Releases (Windows & macOS)
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
