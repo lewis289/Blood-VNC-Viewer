@@ -68,7 +68,7 @@ enum Msg {
     FocusViewport
 
     // Window / timer ticks
-    WindowResized { w: f32, h: f32 }
+    WindowResized { w: f32, h: f32, scale: f32 }
     PollTick
     QuitApp
 }
@@ -80,7 +80,7 @@ struct EditorForm {
     port_text: str = "5900"
     password: str = ""
     compression: str = "Balanced"
-    jpeg_quality: u8 = 6u8
+    jpeg_quality: u8 = 8u8
     view_only: bool = false
     ssh_enabled: bool = false
     ssh_host: str = ""
@@ -141,6 +141,7 @@ struct AppState {
     refreshing_snapshots: bool = false
     win_w: f32 = 1220.0
     win_h: f32 = 820.0
+    win_scale: f32 = 1.0
 
     // Editor state
     form: EditorForm = EditorForm {}
@@ -168,7 +169,8 @@ struct AppState {
     // Thumbnail GPU texture slots keyed by connection id
     thumbs: Map<str, ThumbSlot> = Map.new()
     pending_thumbs: Vec<PendingThumb> = []
-    pending_live_frame: Option<(u32, u32, Vec<u8>)> = .None
+    raw_live_fb: Option<(u32, u32, Vec<u8>)> = .None
+    need_reupload_live: bool = false
     app_icon_tex: ui.ImageId = ui.ImageId.none()
     pending_app_icon: Option<(u32, u32, Vec<u8>)> = .None
 
@@ -290,8 +292,34 @@ fn map_pointer_coords(ev: ui.InputEvent, fb_w: u32, fb_h: u32) -> (u16, u16) {
     (rx, ry)
 }
 
-fn vnc_surface_id() -> ui.Id {
-    ui.key("app_root").child("viewer_root").child("viewer_stage").child("vnc_surface")
+fn compute_viewport_size(win_w: f32, win_h: f32, fb_w: u32, fb_h: u32, fit_to_window: bool) -> (f32, f32) {
+    if fb_w == 0u32 || fb_h == 0u32 {
+        return (64.0, 64.0)
+    }
+    let top_chrome = (if is_macos_titlebar() { 28.0 } else { 0.0 }) + 56.0
+    let avail_w = if win_w > 80.0 { win_w - 16.0 } else { 64.0 }
+    let avail_h = if win_h > top_chrome + 80.0 { win_h - top_chrome - 12.0 } else { 64.0 }
+    let dw = fb_w.to_f32()
+    let dh = fb_h.to_f32()
+    if fit_to_window {
+        let sx = avail_w / dw
+        let sy = avail_h / dh
+        let scale = if sx < sy { sx } else { sy }
+        dw = (dw * scale).to_u64().to_f32()
+        dh = (dh * scale).to_u64().to_f32()
+        if dw < 1.0 { dw = 1.0 }
+        if dh < 1.0 { dh = 1.0 }
+    }
+    (dw, dh)
+}
+
+fn vnc_surface_id(fit_to_window: bool) -> ui.Id {
+    let stage = ui.key("app_root").child("viewer_root").child("viewer_stage")
+    if fit_to_window {
+        stage.child("vnc_surface")
+    } else {
+        stage.child("vnc_scroll").child("vnc_surface")
+    }
 }
 
 fn find_profile_index(list: Vec<blood_vnc.storage.ConnectionProfile>, id: str) -> Option<u64> {
@@ -320,7 +348,7 @@ fn shell(s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.Main {}, title, spec)
     sh.on_close(Msg.QuitApp)
     sh.on_quit(Msg.QuitApp)
-    sh.on_change { info => Msg.WindowResized { w: info.w, h: info.h } }
+    sh.on_change { info => Msg.WindowResized { w: info.w, h: info.h, scale: info.scale } }
 
     // Poll smoothly at 60 FPS during active VNC streaming, slower during snapshot refresh,
     // and gently while idle so external/worker events are always picked up.
@@ -700,7 +728,8 @@ fn draw_editor(s: AppState, mut v: ui.View<Msg>) {
                     v.text("l_qual", "Tight JPEG Quality: ${s.form.jpeg_quality}/9", lbl_st)
                     v.button_styled("q_3", "Low (3)", if s.form.jpeg_quality == 3u8 { active_pill } else { s_btn }, Msg.EditQuality { q: 3u8 })
                     v.button_styled("q_6", "Balanced (6)", if s.form.jpeg_quality == 6u8 { active_pill } else { s_btn }, Msg.EditQuality { q: 6u8 })
-                    v.button_styled("q_9", "Sharp (9)", if s.form.jpeg_quality == 9u8 { active_pill } else { s_btn }, Msg.EditQuality { q: 9u8 })
+                    v.button_styled("q_8", "Crisp (8)", if s.form.jpeg_quality == 8u8 { active_pill } else { s_btn }, Msg.EditQuality { q: 8u8 })
+                    v.button_styled("q_9", "Max (9)", if s.form.jpeg_quality == 9u8 { active_pill } else { s_btn }, Msg.EditQuality { q: 9u8 })
                     let vo_lbl = if s.form.view_only { "View-Only: ON" } else { "View-Only: OFF" }
                     v.button_styled("ed_vo", vo_lbl, if s.form.view_only { active_pill } else { s_btn }, Msg.ToggleEditViewOnly)
                 }
@@ -763,16 +792,84 @@ fn draw_editor(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_vnc_surface(s: AppState, disp_w: f32, disp_h: f32, mut v: ui.View<Msg>) {
+    let fb_w = s.fb_w
+    let fb_h = s.fb_h
+    let surf_border_st = v.style(ui.Style {
+        border: if s.viewport_focused { .Some(col_crimson()) } else { .Some(col_border()) }
+        border_w: 1.0
+    })
+    v.col("vnc_surface", ui.Box { style: surf_border_st, w: ui.Sizing.fixed(disp_w), h: ui.Sizing.fixed(disp_h) }) { mut v =>
+        v.image("vnc_fb_img", ui.Size { w: disp_w, h: disp_h }, s.live_tex)
+    }
+    let surf_id = v.last_id()
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, .. } => {
+                let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
+                ui.Reply.Send(Msg.ViewportPointer {
+                    btn_change: .Some((button, true))
+                    rx
+                    ry
+                    focus_id: .Some(surf_id)
+                })
+            }
+            .Up { button } => {
+                let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
+                ui.Reply.Send(Msg.ViewportPointer {
+                    btn_change: .Some((button, false))
+                    rx
+                    ry
+                    focus_id: .None
+                })
+            }
+            .Move => {
+                let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
+                ui.Reply.Send(Msg.ViewportPointer {
+                    btn_change: .None
+                    rx
+                    ry
+                    focus_id: .None
+                })
+            }
+            .Wheel { dx, dy, .. } => {
+                let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
+                ui.Reply.Send(Msg.ViewportWheel { dy, dx, rx, ry })
+            }
+            .Key { key, .. } => {
+                ui.Reply.Send(Msg.ViewportKey { down: true, key, shift: ev.mods.shift })
+            }
+            .KeyUp { key } => {
+                ui.Reply.Send(Msg.ViewportKey { down: false, key, shift: ev.mods.shift })
+            }
+            .Mods => {
+                ui.Reply.Send(Msg.ViewportMods { mods: ev.mods })
+            }
+            .Text { text } => {
+                ui.Reply.Send(Msg.ViewportText { text: text.clone() })
+            }
+            .Focus => {
+                ui.Reply.Send(Msg.ViewportFocus { focused: true })
+            }
+            .Blur => {
+                ui.Reply.Send(Msg.ViewportFocus { focused: false })
+            }
+            _ => ui.Reply.Pass
+        }
+    }
+}
+
 fn draw_viewer(s: AppState, mut v: ui.View<Msg>) {
     let bar_st = v.style(ui.Style {
         bg: .Some(col_surface())
         border: .Some(col_border())
         border_w: 1.0
-        pad: ui.Insets.xy(18.0, 10.0)
+        pad: ui.Insets.xy(14.0, 8.0)
+        clip_children: true
     })
     let title_st = v.style(ui.Style {
         color: .Some(col_text())
-        font: ui.Font.sized(14.0, 0u8)
+        font: ui.Font.sized(13.5, 0u8)
     })
     let stat_st = v.style(ui.Style {
         bg: .Some(col_card())
@@ -780,14 +877,14 @@ fn draw_viewer(s: AppState, mut v: ui.View<Msg>) {
         border_w: 1.0
         color: .Some(col_ok_text())
         radius: 5.0
-        pad: ui.Insets.xy(8.0, 4.0)
+        pad: ui.Insets.xy(7.0, 4.0)
         font: ui.Font.sized(11.0, 0u8)
     })
     let ssh_st = v.style(ui.Style {
         bg: .Some(col_ssh_bg())
         color: .Some(col_ssh_text())
         radius: 5.0
-        pad: ui.Insets.xy(8.0, 4.0)
+        pad: ui.Insets.xy(7.0, 4.0)
         font: ui.Font.sized(11.0, 0u8)
     })
     let muted_st = v.style(ui.Style {
@@ -796,14 +893,15 @@ fn draw_viewer(s: AppState, mut v: ui.View<Msg>) {
     })
     let stage_st = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x07080Bu32, 1.0))
+        clip_children: true
     })
     let p_btn = btn_primary(mut v)
     let sm_btn = btn_small(mut v)
 
     v.col("viewer_root", ui.Box { h: .Fill }) { mut v =>
-        // Session control bar
-        v.row("viewer_bar", ui.Box { style: bar_st, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-            v.row("vb_left", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        // Pinned session control bar (fixed 48pt height, never covered by desktop canvas)
+        v.row("viewer_bar", ui.Box { style: bar_st, h: ui.Sizing.fixed(48.0), align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("vb_left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 v.button_styled("btn_disc", "Disconnect", p_btn, Msg.Disconnect)
                 v.text("vb_title", s.active_title, title_st)
                 if s.fb_w > 0u32 && s.fb_h > 0u32 {
@@ -811,7 +909,7 @@ fn draw_viewer(s: AppState, mut v: ui.View<Msg>) {
                 }
                 v.text("vb_comp", "${s.encoding_name} · ${s.ratio_text} · ${s.wire_kb} KB", stat_st)
                 if s.active_ssh {
-                    v.text("vb_ssh", "OpenSSH Tunnel", ssh_st)
+                    v.text("vb_ssh", "SSH", ssh_st)
                 }
                 if s.active_connected {
                     let foc_st = if s.viewport_focused {
@@ -823,7 +921,7 @@ fn draw_viewer(s: AppState, mut v: ui.View<Msg>) {
                             border_w: 1.0
                             color: .Some(col_warn_text())
                             radius: 5.0
-                            pad: ui.Insets.xy(8.0, 4.0)
+                            pad: ui.Insets.xy(7.0, 4.0)
                             font: ui.Font.sized(11.0, 0u8)
                         })
                     }
@@ -832,13 +930,13 @@ fn draw_viewer(s: AppState, mut v: ui.View<Msg>) {
                     } else if s.viewport_focused {
                         "Input: Active"
                     } else {
-                        "Click Desktop for Keys"
+                        "Click Desktop"
                     }
                     v.text("vb_focus", foc_lbl, foc_st)
                 }
             }
             v.row("vb_right", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                v.button_styled("btn_snap_now", "Snapshot", sm_btn, Msg.CaptureSnapshot)
+                v.button_styled("btn_snap_now", "Snap", sm_btn, Msg.CaptureSnapshot)
                 v.button_styled("btn_refresh_now", "Refresh", sm_btn, Msg.RequestRefresh)
                 v.button_styled("btn_cad", "Ctrl+Alt+Del", sm_btn, Msg.SendCtrlAltDel)
                 let fit_lbl = if s.fit_to_window { "Scale: Fit" } else { "Scale: 1:1" }
@@ -848,82 +946,17 @@ fn draw_viewer(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        // Main remote desktop stage
-        v.col("viewer_stage", ui.Box { style: stage_st, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        // Clipped remote desktop stage — can NEVER paint over or block viewer_bar!
+        let stage_align = if s.fit_to_window { ui.Align.Center } else { ui.Align.Start }
+        let stage_justify = if s.fit_to_window { ui.Justify.Center } else { ui.Justify.Start }
+        v.col("viewer_stage", ui.Box { style: stage_st, h: .Fill, align: stage_align, justify: stage_justify }) { mut v =>
             if !s.live_tex.is_none() && s.fb_w > 0u32 && s.fb_h > 0u32 {
-                let avail_w = if s.win_w > 40.0 { s.win_w - 24.0 } else { 800.0 }
-                let avail_h = if s.win_h > 120.0 { s.win_h - 96.0 } else { 600.0 }
-                let disp_w = s.fb_w.to_f32()
-                let disp_h = s.fb_h.to_f32()
+                let (disp_w, disp_h) = compute_viewport_size(s.win_w, s.win_h, s.fb_w, s.fb_h, s.fit_to_window)
                 if s.fit_to_window {
-                    let sx = avail_w / disp_w
-                    let sy = avail_h / disp_h
-                    let scale = if sx < sy { sx } else { sy }
-                    disp_w = disp_w * scale
-                    disp_h = disp_h * scale
-                }
-                let fb_w = s.fb_w
-                let fb_h = s.fb_h
-                let surf_border_st = v.style(ui.Style {
-                    border: if s.viewport_focused { .Some(col_crimson()) } else { .Some(col_border()) }
-                    border_w: 1.0
-                })
-                v.col("vnc_surface", ui.Box { style: surf_border_st, w: ui.Sizing.fixed(disp_w), h: ui.Sizing.fixed(disp_h) }) { mut v =>
-                    v.image("vnc_fb_img", ui.Size { w: disp_w, h: disp_h }, s.live_tex)
-                }
-                let surf_id = v.last_id()
-                v.on_input { move ev =>
-                    match ev.kind {
-                        .Down { button, .. } => {
-                            let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
-                            ui.Reply.Send(Msg.ViewportPointer {
-                                btn_change: .Some((button, true))
-                                rx
-                                ry
-                                focus_id: .Some(surf_id)
-                            })
-                        }
-                        .Up { button } => {
-                            let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
-                            ui.Reply.Send(Msg.ViewportPointer {
-                                btn_change: .Some((button, false))
-                                rx
-                                ry
-                                focus_id: .None
-                            })
-                        }
-                        .Move => {
-                            let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
-                            ui.Reply.Send(Msg.ViewportPointer {
-                                btn_change: .None
-                                rx
-                                ry
-                                focus_id: .None
-                            })
-                        }
-                        .Wheel { dx, dy, .. } => {
-                            let (rx, ry) = map_pointer_coords(ev, fb_w, fb_h)
-                            ui.Reply.Send(Msg.ViewportWheel { dy, dx, rx, ry })
-                        }
-                        .Key { key, .. } => {
-                            ui.Reply.Send(Msg.ViewportKey { down: true, key, shift: ev.mods.shift })
-                        }
-                        .KeyUp { key } => {
-                            ui.Reply.Send(Msg.ViewportKey { down: false, key, shift: ev.mods.shift })
-                        }
-                        .Mods => {
-                            ui.Reply.Send(Msg.ViewportMods { mods: ev.mods })
-                        }
-                        .Text { text } => {
-                            ui.Reply.Send(Msg.ViewportText { text: text.clone() })
-                        }
-                        .Focus => {
-                            ui.Reply.Send(Msg.ViewportFocus { focused: true })
-                        }
-                        .Blur => {
-                            ui.Reply.Send(Msg.ViewportFocus { focused: false })
-                        }
-                        _ => ui.Reply.Pass
+                    draw_vnc_surface(s, disp_w, disp_h, mut v)
+                } else {
+                    v.scroll("vnc_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        draw_vnc_surface(s, disp_w, disp_h, mut v)
                     }
                 }
             } else {
@@ -977,6 +1010,8 @@ fn start_connect(mut s: AppState, move profile: blood_vnc.storage.ConnectionProf
     s.last_mods = ui.Mods {}
     s.viewport_focused = false
     s.need_focus_viewport = false
+    s.raw_live_fb = .None
+    s.need_reupload_live = false
     s.out_vnc.push(blood_vnc.worker.SessionCmd.Connect { profile })
 }
 
@@ -1168,6 +1203,8 @@ fn on_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .ToggleFitScale => {
             s.fit_to_window = !s.fit_to_window
+            s.need_reupload_live = true
+            s.need_focus_viewport = true
         }
         .ToggleViewerViewOnly => {
             s.active_view_only = !s.active_view_only
@@ -1254,11 +1291,25 @@ fn on_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.viewport_focused = focused
         }
         .FocusViewport => {
-            cmds.focus(vnc_surface_id())
+            cmds.focus(vnc_surface_id(s.fit_to_window))
         }
-        .WindowResized { w, h } => {
-            if w > 0.0 { s.win_w = w }
-            if h > 0.0 { s.win_h = h }
+        .WindowResized { w, h, scale } => {
+            let changed = false
+            if w > 0.0 && w != s.win_w {
+                s.win_w = w
+                changed = true
+            }
+            if h > 0.0 && h != s.win_h {
+                s.win_h = h
+                changed = true
+            }
+            if scale >= 0.5 && scale != s.win_scale {
+                s.win_scale = scale
+                changed = true
+            }
+            if changed && s.screen == .Viewer && s.fit_to_window {
+                s.need_reupload_live = true
+            }
         }
         .PollTick => ()
         .QuitApp => {
@@ -1268,11 +1319,60 @@ fn on_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+// High-quality SIMD multi-tap downscaler for Fit mode:
+// Single-mip GPU bilinear sampling drops intermediate pixels and looks pixelated when
+// shrinking a high-res desktop into a smaller window. Resampling to the viewport's exact
+// physical display pixels (disp * backing_scale) via pkg/image's Lanczos filter makes
+// scaled text and UI edges razor-sharp!
+pub fn resample_for_display(
+    fb_w: u32,
+    fb_h: u32,
+    move fb_rgba: Vec<u8>,
+    disp_w: f32,
+    disp_h: f32,
+    backing_scale: f32,
+    fit_to_window: bool,
+) -> (u32, u32, Vec<u8>) {
+    if !fit_to_window || fb_w == 0u32 || fb_h == 0u32 {
+        return (fb_w, fb_h, fb_rgba)
+    }
+    let scale = if backing_scale >= 1.0 { backing_scale } else { 1.0 }
+    let phys_w = (disp_w * scale + 0.5).to_u64().to_u32()
+    let phys_h = (disp_h * scale + 0.5).to_u64().to_u32()
+    if phys_w == 0u32 || phys_h == 0u32 || (phys_w >= fb_w && phys_h >= fb_h) {
+        return (fb_w, fb_h, fb_rgba)
+    }
+    let target_w = if phys_w < fb_w { phys_w } else { fb_w }
+    let target_h = if phys_h < fb_h { phys_h } else { fb_h }
+    let src_img = image.Image { w: fb_w, h: fb_h, pixels: fb_rgba }
+    let resized = try image.resize(src_img, target_w, target_h)
+    match move resized {
+        .Ok(img) => (img.w, img.h, img.pixels)
+        .Err(_) => (src_img.w, src_img.h, src_img.pixels)
+    }
+}
+
 fn upload_pending_textures(
     mut r: ui.app.Runner<ui.app.Main, Msg>,
     mut state: AppState,
 ) -> bool needs { ui.WindowHost } {
     let changed = false
+
+    // Keep window dimensions & DPI scale in sync directly from the native window
+    if r.window(ui.app.Main {}) is .Some(info) {
+        if info.w > 0.0 && info.w != state.win_w {
+            state.win_w = info.w
+            if state.screen == .Viewer && state.fit_to_window { state.need_reupload_live = true }
+        }
+        if info.h > 0.0 && info.h != state.win_h {
+            state.win_h = info.h
+            if state.screen == .Viewer && state.fit_to_window { state.need_reupload_live = true }
+        }
+        if info.scale >= 0.5 && info.scale != state.win_scale {
+            state.win_scale = info.scale
+            if state.screen == .Viewer && state.fit_to_window { state.need_reupload_live = true }
+        }
+    }
 
     // Upload app header icon once if queued
     let icon_opt = std.mem.take(mut state.pending_app_icon)
@@ -1287,23 +1387,29 @@ fn upload_pending_textures(
         }
     }
 
-    // Upload latest live VNC frame (drop older queued frames for zero lag!)
-    let live_opt = std.mem.take(mut state.pending_live_frame)
-    if live_opt is .Some((w, h, rgba)) {
-        let prev_tex = state.live_tex
-        let new_tex = prev_tex
-        let ok = r.with_window(ui.app.Main {}) { mut sh =>
-            if prev_tex.is_none() {
-                new_tex = sh.upload_image(rgba, w.to_u64(), h.to_u64())
-            } else {
-                new_tex = sh.replace_image(prev_tex, rgba, w.to_u64(), h.to_u64())
+    // Upload latest live VNC frame (anti-aliased to physical viewport pixels when downscaling!)
+    if state.need_reupload_live {
+        state.need_reupload_live = false
+        if state.raw_live_fb is .Some((w, h, raw_pixels)) {
+            let (disp_w, disp_h) = compute_viewport_size(state.win_w, state.win_h, w, h, state.fit_to_window)
+            let (up_w, up_h, up_rgba) = resample_for_display(
+                w, h, raw_pixels.clone(), disp_w, disp_h, state.win_scale, state.fit_to_window,
+            )
+            let prev_tex = state.live_tex
+            let new_tex = prev_tex
+            let ok = r.with_window(ui.app.Main {}) { mut sh =>
+                if prev_tex.is_none() {
+                    new_tex = sh.upload_image(up_rgba, up_w.to_u64(), up_h.to_u64())
+                } else {
+                    new_tex = sh.replace_image(prev_tex, up_rgba, up_w.to_u64(), up_h.to_u64())
+                }
             }
-        }
-        if ok {
-            state.live_tex = new_tex
-            state.fb_w = w
-            state.fb_h = h
-            changed = true
+            if ok {
+                state.live_tex = new_tex
+                state.fb_w = w
+                state.fb_h = h
+                changed = true
+            }
         }
     }
 
@@ -1510,7 +1616,8 @@ pub fn main() -> u8 {
                                 }
                                 .Frame { w, h, rgba, ratio_text, encoding_name, wire_kb, frame_count, .. } => {
                                     let was_empty = state.fb_w == 0u32
-                                    state.pending_live_frame = .Some((w, h, rgba))
+                                    state.raw_live_fb = .Some((w, h, rgba))
+                                    state.need_reupload_live = true
                                     state.ratio_text = ratio_text
                                     state.encoding_name = encoding_name
                                     state.wire_kb = wire_kb

@@ -1,0 +1,43 @@
+name: Build macOS Portable (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing release tag (e.g. v0.1.2) to attach the macOS bundle to"
+        required: false
+        type: string
+        default: ""
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  macos-arm64:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain (macOS arm64)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build & Package Portable macOS Binary
+        run: bash ./scripts/build-macos.sh
+
+      - name: Upload macOS Portable Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-vnc-macos-arm64-portable
+          path: dist/blood-vnc-macos-arm64-portable.tar.gz
+
+      - name: Attach to Existing GitHub Release (if tag provided)
+        if: inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          files: dist/blood-vnc-macos-arm64-portable.tar.gz

@@ -298,7 +298,7 @@ test "viewer viewport routes pointer clicks, accurate coordinates, focus, and ke
     w.prefer(.Instant)
     let _ = w.step_with(s, mut sh, text, |st, mut v| blood_vnc.draw(ui.app.Main {}, st, mut v))
 
-    let surf_id = blood_vnc.vnc_surface_id()
+    let surf_id = blood_vnc.vnc_surface_id(true)
     let rect_opt = w.rect_of(surf_id)
     assert rect_opt.is_some()
     let .Some(r) = rect_opt else { return }
@@ -374,4 +374,53 @@ test "viewer viewport routes pointer clicks, accurate coordinates, focus, and ke
         _ => false
     }
     assert enter_ok && a_down_ok && a_up_ok
+}
+
+test "viewer toolbar stays visible in both Fit and 1:1 modes on large 2560x1440 desktop" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = blood_vnc.AppState {
+        screen: .Viewer
+        active_connected: true
+        active_title: "BigDesktop"
+        fb_w: 2560u32
+        fb_h: 1440u32
+        fit_to_window: true
+        live_tex: ui.ImageId { raw: 1u32 }
+        win_w: 1220.0
+        win_h: 820.0
+    }
+    let w = ui.Scene.open<blood_vnc.Msg>(256u64, 1220.0, 820.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, text, |st, mut v| blood_vnc.draw(ui.app.Main {}, st, mut v))
+
+    let bar_id = ui.key("app_root").child("viewer_root").child("viewer_bar")
+    let stage_id = ui.key("app_root").child("viewer_root").child("viewer_stage")
+    let .Some(bar_fit) = w.rect_of(bar_id) else { assert false; return }
+    let .Some(stage_fit) = w.rect_of(stage_id) else { assert false; return }
+    let .Some(surf_fit) = w.rect_of(blood_vnc.vnc_surface_id(true)) else { assert false; return }
+    // Toolbar stays pinned at top above stage and surface never overlaps toolbar
+    assert bar_fit.h >= 40.0
+    assert stage_fit.y >= bar_fit.y + bar_fit.h - 1.0
+    assert surf_fit.y >= stage_fit.y - 1.0
+    assert surf_fit.w <= 1220.0 && surf_fit.h <= stage_fit.h + 2.0
+
+    // Toggle to 1:1 mode on 2560x1440 inside 1220x820 -> toolbar MUST still stay at top above stage!
+    s.fit_to_window = false
+    let _ = w.step_with(s, mut sh, text, |st, mut v| blood_vnc.draw(ui.app.Main {}, st, mut v))
+    let .Some(bar_1to1) = w.rect_of(bar_id) else { assert false; return }
+    let .Some(stage_1to1) = w.rect_of(stage_id) else { assert false; return }
+    assert bar_1to1.h >= 40.0
+    assert stage_1to1.y >= bar_1to1.y + bar_1to1.h - 1.0
+}
+
+test "resample_for_display anti-aliases downscaled frames to exact physical pixels" {
+    let fb = blood_vnc.rfb.Framebuffer.new(1920u32, 1080u32)
+    fb.fill_rect(0u32, 0u32, 1920u32, 1080u32, 120u8, 160u8, 200u8)
+    let (w1, h1, px1) = blood_vnc.resample_for_display(1920u32, 1080u32, fb.pixels.clone(), 960.0, 540.0, 1.0, true)
+    assert w1 == 960u32 && h1 == 540u32
+    assert px1.len() == 960u64 * 540u64 * 4u64
+    // At 1:1 mode, returns full native dimensions untouched
+    let (w2, h2, _) = blood_vnc.resample_for_display(1920u32, 1080u32, move fb.pixels, 960.0, 540.0, 1.0, false)
+    assert w2 == 1920u32 && h2 == 1080u32
 }

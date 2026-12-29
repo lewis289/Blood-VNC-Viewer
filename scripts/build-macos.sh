@@ -35,9 +35,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>dev.blood.vncviewer</string>
     <key>CFBundleVersion</key>
-    <string>0.1.1</string>
+    <string>0.1.2</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.1</string>
+    <string>0.1.2</string>
     <key>CFBundleExecutable</key>
     <string>blood-vnc</string>
     <key>CFBundleIconFile</key>

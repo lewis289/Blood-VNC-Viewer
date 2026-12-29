@@ -24,7 +24,7 @@ pub struct ConnectionProfile {
     pub ssh_user: str = ""
     pub ssh_key_path: str = ""
     pub compression: str = "Balanced"
-    pub jpeg_quality: u8 = 6u8
+    pub jpeg_quality: u8 = 8u8
     pub view_only: bool = false
     pub last_resolution: str = ""
     pub last_status: str = "Never connected"
@@ -44,7 +44,7 @@ pub fn ConnectionProfile.empty(id: str) -> ConnectionProfile {
         ssh_user: ""
         ssh_key_path: ""
         compression: "Balanced"
-        jpeg_quality: 6u8
+        jpeg_quality: 8u8
         view_only: false
         last_resolution: ""
         last_status: "Not connected yet"
